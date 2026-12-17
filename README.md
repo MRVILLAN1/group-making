@@ -1,4 +1,4 @@
-# VILLAN PUBLIC BOT (public-v7)
+# VILLAN PUBLIC BOT (public-v8)
 
 Public channel + group banane, connect karne aur sab par broadcast/pin karne wala bot.
 
@@ -54,7 +54,7 @@ pip install -r requirements.txt
 python main.py
 ```
 
-Log me `VERSION: public-v7` dikhe to bot chal gaya.
+Log me `VERSION: public-v8` dikhe to bot chal gaya.
 
 ## Commands
 

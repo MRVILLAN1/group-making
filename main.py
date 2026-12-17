@@ -1,5 +1,5 @@
-# VILLAN PUBLIC BOT v7 (10 channel create)
-# Public user command de -> bot auto name/username se public channel + group banaye.
+# VILLAN PUBLIC BOT v8 (all bug fixes)
+# Public user name + base username de -> bot 10 public channel banaye.
 # Koi bhi apna channel/group add kar sake. Owner main ID se sab connected
 # group/channel par message, pin button se single text pin, aur daily
 # 9 / 2 / raat 7 baje sare channels me automatic broadcast.
@@ -17,7 +17,6 @@ import random
 import sqlite3
 import logging
 import asyncio
-import subprocess
 import shutil
 from datetime import datetime, timezone, timedelta
 
@@ -37,18 +36,24 @@ logger = logging.getLogger("VILLAN_PUBLIC_BOT")
 logging.getLogger("pyrogram.session.session").setLevel(logging.ERROR)
 logging.getLogger("pyrogram.connection.connection").setLevel(logging.WARNING)
 
-VERSION = "public-v7"
-API_ID = int(os.environ.get("API_ID", "0") or 0)
+VERSION = "public-v8"
+def _env_int(name, default=0):
+    try:
+        return int(os.environ.get(name, "") or default)
+    except ValueError:
+        raise SystemExit(f"Env {name} me sirf number dalo, text nahi.")
+
+
+API_ID = _env_int("API_ID")
 API_HASH = os.environ.get("API_HASH", "")
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
 SESSION_STRING = os.environ.get("SESSION_STRING", "")
-OWNER_ID = int(os.environ.get("OWNER_ID", "0") or 0)
-BASE_USERNAME_ENV = os.environ.get("BASE_USERNAME", "").strip().lstrip("@").lower()
-PORT = int(os.environ.get("PORT", "8000") or 8000)
+OWNER_ID = _env_int("OWNER_ID")
+PORT = _env_int("PORT", 8000)
 COOLDOWN_HOURS = float(os.environ.get("CREATE_COOLDOWN_HOURS", "24") or 24)
 DB_FILE = os.environ.get("DB_FILE", "data.db")
-BACKUP_CHAT_ID = int(os.environ.get("BACKUP_CHAT_ID", "0") or 0)
-UPDATES_CHANNEL_ID = int(os.environ.get("UPDATES_CHANNEL_ID", "0") or 0)
+BACKUP_CHAT_ID = _env_int("BACKUP_CHAT_ID")
+UPDATES_CHANNEL_ID = _env_int("UPDATES_CHANNEL_ID")
 DRIVE_FOLDER_ID = os.environ.get("DRIVE_FOLDER_ID", "")
 YOUTUBE_STREAM_KEY = os.environ.get("YOUTUBE_STREAM_KEY", "")
 VIDEO_DIR = os.environ.get("VIDEO_DIR", "videos")
@@ -113,10 +118,6 @@ def setting_set(k, v):
     conn.close()
 
 
-def base_username():
-    return (setting_get("base_username") or BASE_USERNAME_ENV).strip().lstrip("@").lower()
-
-
 def chat_save(chat_id, title, username, chat_type, source, added_by, creator_username=""):
     conn = _db()
     conn.execute(
@@ -134,12 +135,19 @@ def chat_save(chat_id, title, username, chat_type, source, added_by, creator_use
 
 
 def chats_all(chat_type=None):
+    """Connected chats. Updates/Backup channel kabhi is list me nahi aayega,
+    taaki wahan broadcast/daily/pin galti se na jaye."""
     conn = _db()
+    sql = "SELECT * FROM chats WHERE active=1"
+    params = []
     if chat_type:
-        rows = conn.execute("SELECT * FROM chats WHERE active=1 AND chat_type=? "
-                            "ORDER BY created_at", (chat_type,)).fetchall()
-    else:
-        rows = conn.execute("SELECT * FROM chats WHERE active=1 ORDER BY created_at").fetchall()
+        sql += " AND chat_type=?"
+        params.append(chat_type)
+    for sys_id in (UPDATES_CHANNEL_ID, BACKUP_CHAT_ID):
+        if sys_id:
+            sql += " AND chat_id != ?"
+            params.append(sys_id)
+    rows = conn.execute(sql + " ORDER BY created_at", params).fetchall()
     conn.close()
     return [dict(r) for r in rows]
 
@@ -319,7 +327,8 @@ def start_keyboard(uid):
                      InlineKeyboardButton("👑 Owner Panel", callback_data="panel")])
         rows.append([InlineKeyboardButton("🔴 Live Stream Chalao", callback_data="live_start"),
                      InlineKeyboardButton("⏹ Live Band Karo", callback_data="live_stop")])
-    rows.append([InlineKeyboardButton("❓ Help", callback_data="help")])
+    rows.append([InlineKeyboardButton("🆔 ID Nikalo", callback_data="get_id"),
+                 InlineKeyboardButton("❓ Help", callback_data="help")])
     return InlineKeyboardMarkup(rows)
 
 
@@ -351,7 +360,8 @@ async def ask_create(message, uid):
                         "10 ke 10 channel ka name yahi same rahega.")
 
 
-async def do_create10(message, uid, title, base, creator_username=""):
+async def do_create10(message, uid, title, base, creator_username="",
+                      description="", photo_path=None):
     """Ek name + ek base username se 10 public channel, alag-alag username."""
     if CREATE_LOCK.locked():
         await message.reply("⏳ Ek create pehle se chal raha hai, line me lag gaye ho. "
@@ -376,6 +386,16 @@ async def do_create10(message, uid, title, base, creator_username=""):
                     break
                 continue
             used.add(res)
+            if description:
+                try:
+                    await userbot.set_chat_description(cid, description[:255])
+                except Exception:
+                    pass
+            if photo_path:
+                try:
+                    await userbot.set_chat_photo(cid, photo=photo_path)
+                except Exception:
+                    pass
             w = await make_admin(cid, BOT_ID, bot_privileges())
             if w:
                 warns.append(f"@{res} me bot admin fail: {w}")
@@ -394,9 +414,20 @@ async def do_create10(message, uid, title, base, creator_username=""):
             except Exception:
                 pass
             await asyncio.sleep(3)
+        if len(made) == 10:
+            record_create(uid)  # cooldown sirf pure 10 banne par
         if made:
-            record_create(uid)
             schedule_backup()
+            if OWNER_ID and OWNER_ID != uid:
+                try:
+                    await bot.send_message(
+                        OWNER_ID,
+                        f"📢 Naye 10 channel bane\n"
+                        f"👤 Creator: @{creator_username or 'username nahi'}\n"
+                        f"Name: {title}\n"
+                        + "\n".join(f"https://t.me/{u}" for u in made))
+                except Exception:
+                    pass
         text = f"✅ **{len(made)}/10 channel ban gaye!**\nName: **{title}**\n"
         for n, uname in enumerate(made, 1):
             text += f"\n{n}. https://t.me/{uname}"
@@ -435,10 +466,12 @@ def parse_chat_ref(message):
 
 async def do_add(client, message, uid):
     ref = parse_chat_ref(message)
+    joined_via_invite = False
     if isinstance(ref, tuple) and ref[0] == "invite":
         try:
             joined = await bot.join_chat("https://" + ref[1])
             ref = joined.id
+            joined_via_invite = True
         except Exception as e:
             await message.reply(f"❌ Invite link se join nahi hua: {e}\n"
                                 f"Bot ko admin banakar @username bhejo.")
@@ -465,6 +498,11 @@ async def do_add(client, message, uid):
                 not in ("administrator", "creator", "owner"):
             raise RuntimeError("bot admin nahi hai")
     except Exception:
+        if joined_via_invite:
+            try:
+                await bot.leave_chat(chat.id)
+            except Exception:
+                pass
         await message.reply("❌ Bot us chat me admin nahi hai. Pehle bot ko "
                             "**admin** banao (Post Messages + Pin Messages ON), "
                             "phir dobara @username bhejo.")
@@ -592,7 +630,7 @@ async def send_copy_to_all(source_msg, chat_type=None):
     return ok, fail, fails
 
 
-async def send_text_pin_all(text):
+async def send_text_pin_all(text, entities=None):
     """Single text sab jagah bhejo + pin karo. Message ek hi baar jayega,
     pin fail ho to dusra client wahi message pin karega, naya nahi bhejega."""
     ok, fail, fails = 0, 0, []
@@ -601,7 +639,8 @@ async def send_text_pin_all(text):
         for client in (bot, userbot):
             try:
                 msg = await flood_retry(
-                    lambda cl=client: cl.send_message(c["chat_id"], text))
+                    lambda cl=client: cl.send_message(c["chat_id"], text,
+                                                      entities=entities))
                 sender = client
                 break
             except Exception as e:
@@ -742,6 +781,12 @@ async def restore_db():
         async for msg in bot.get_chat_history(BACKUP_CHAT_ID, limit=50):
             if msg.document and (msg.caption or "") == "GROUP_MAKING_DB_BACKUP":
                 await bot.download_media(msg, file_name=DB_FILE)
+                for suffix in ("-wal", "-shm"):
+                    try:
+                        os.remove(DB_FILE + suffix)
+                    except Exception:
+                        pass
+                db_init()  # purane backup me naye column na hon to bana do
                 logger.info("DB backup restore ho gaya")
                 return
     except Exception as e:
@@ -921,17 +966,13 @@ def live_running():
 async def live_download_videos(status_msg):
     """Google Drive folder se MP4 download karo (pehle se hon to skip)."""
     os.makedirs(VIDEO_DIR, exist_ok=True)
-    existing = []
-    for root, _dirs, files in os.walk(VIDEO_DIR):
-        existing += [os.path.join(root, f) for f in files if f.lower().endswith(".mp4")]
-    if existing:
-        return sorted(existing)
     try:
         import gdown
     except ImportError:
         raise RuntimeError("gdown install nahi hai (requirements check karo)")
     await status_msg.edit("🔴 **Live taiyaar ho raha hai**\n"
-                          "Google Drive se videos download ho rahe hain...")
+                          "Google Drive se videos check/download ho rahe hain "
+                          "(naye video bhi aa jayenge)...")
     loop = asyncio.get_event_loop()
     await loop.run_in_executor(None, lambda: gdown.download_folder(
         id=DRIVE_FOLDER_ID, output=VIDEO_DIR, quiet=True,
@@ -947,6 +988,8 @@ async def live_runner(status_msg):
     Stream key kabhi log/message me nahi dikhegi."""
     try:
         videos = await live_download_videos(status_msg)
+        if LIVE["stopping"]:
+            return
         if not videos:
             await status_msg.edit("❌ Drive folder me koi MP4 video nahi mila. "
                                   "Live band hai.")
@@ -1016,6 +1059,8 @@ async def live_start(message):
                             "deploy use karo, usme ffmpeg hai.")
         return
     status = await message.reply("🔴 **Live shuru ho raha hai...**")
+    setting_set("live_was_running", "1")
+    schedule_backup()
     LIVE["stopping"] = False
     LIVE["task"] = asyncio.create_task(live_runner(status))
 
@@ -1025,6 +1070,8 @@ async def live_stop(message):
         await message.reply("⏹ Live chal hi nahi raha hai.")
         return
     LIVE["stopping"] = True
+    setting_set("live_was_running", "")
+    schedule_backup()
     if LIVE["process"] is not None:
         try:
             LIVE["process"].terminate()
@@ -1102,7 +1149,9 @@ async def owner_panel(message):
             f"📅 Daily broadcast: `{'set hai (9, 2, raat 7)' if daily else 'set nahi hai'}`\n"
             f"©️ Updates channel: `{'set hai' if UPDATES_CHANNEL_ID else 'env me UPDATES_CHANNEL_ID nahi hai'}`\n"
             f"©️ Copyright last check: `{setting_get('copyright_last_check') or 'abhi nahi hua'}`\n"
-            f"🔴 YouTube Live: `{'CHAL RAHA hai ' + str(LIVE['started_at']) + ' IST se' if live_running() else 'band hai'}`")
+            f"🔴 YouTube Live: `{'CHAL RAHA hai ' + str(LIVE['started_at']) + ' IST se' if live_running() else 'band hai'}`"
+            + ("\n⚠️ Creator account par channel bahut ho gaye hain, "
+               "Telegram limit ke paas hai!" if n_ch >= 400 else ""))
     kb = InlineKeyboardMarkup([
         [InlineKeyboardButton("📢 Broadcast", callback_data="broadcast"),
          InlineKeyboardButton("📌 Pin", callback_data="pin")],
@@ -1175,15 +1224,23 @@ async def callbacks(client, query):
     elif data == "mychats":
         await show_mychats(msg, uid)
     elif data.startswith("delcr:") or data.startswith("delcryes:"):
+        async def reply_dm(text, reply_markup=None):
+            # Updates channel me button dabe to jawab owner ke DM me jaye,
+            # channel me sabke saamne nahi
+            ctype = str(getattr(getattr(msg, "chat", None), "type", ""))
+            if "private" in ctype.lower():
+                await msg.reply(text, reply_markup=reply_markup)
+            else:
+                await bot.send_message(uid, text, reply_markup=reply_markup)
         if not is_owner(uid):
-            await msg.reply("❌ Ye sirf owner ke liye hai.")
+            await reply_dm("❌ Ye sirf owner ke liye hai.")
             return
         cid = int(data.split(":", 1)[1])
         conn = _db()
         row = conn.execute("SELECT * FROM chats WHERE chat_id=?", (cid,)).fetchone()
         conn.close()
         if not row:
-            await msg.reply("❌ Channel list me nahi mila.")
+            await reply_dm("❌ Channel list me nahi mila.")
             return
         c = dict(row)
         if data.startswith("delcr:"):
@@ -1191,7 +1248,7 @@ async def callbacks(client, query):
                 [InlineKeyboardButton("✅ Ha, channel delete karo",
                                       callback_data=f"delcryes:{cid}")],
                 [InlineKeyboardButton("❌ Cancel", callback_data="done_mode")]])
-            await msg.reply(
+            await reply_dm(
                 f"🗑 **Pakka delete karna hai?**\n\n📢 {c['title']}\n"
                 f"🔗 https://t.me/{c['username'] if c['username'] else cid}\n"
                 f"👤 Creator: {await creator_label(c)}\n\n"
@@ -1203,10 +1260,10 @@ async def callbacks(client, query):
                     f"📢 {c['title']}\n"
                     f"🔗 https://t.me/{c['username'] if c['username'] else cid}\n"
                     f"👤 Creator: {await creator_label(c)}")
-            await msg.reply("✅ " + text)
+            await reply_dm("✅ " + text)
             await post_update(text)
         else:
-            await msg.reply(f"❌ Channel delete nahi hua: {err}\n"
+            await reply_dm(f"❌ Channel delete nahi hua: {err}\n"
                             f"Ye channel dusre account ka hai to wahi owner delete "
                             f"kar sakta hai. List se hatana hai to My Chats me "
                             f"❌ Hatao button dabao.")
@@ -1221,6 +1278,26 @@ async def callbacks(client, query):
             await msg.reply(f"❌ Hata diya: {row['title']}")
         else:
             await msg.reply("❌ Ye tumhara chat nahi hai.")
+    elif data == "get_id":
+        STATES[uid] = "get_id"
+        await msg.reply(f"🆔 Tumhari ID: `{uid}`\n\n"
+                        f"Channel/group ki ID chahiye to us channel ka koi "
+                        f"message yahan **forward** karo, ID mil jayegi. "
+                        f"(Backup/Updates channel ke liye yahi ID env me dalni hai)")
+    elif data == "skip_desc":
+        mode = STATES.get(uid)
+        if isinstance(mode, tuple) and mode[0] == "create_desc":
+            STATES[uid] = ("create_photo", mode[1], mode[2], "")
+            kb = InlineKeyboardMarkup([[InlineKeyboardButton(
+                "⏭ Photo Skip Karo", callback_data="skip_photo")]])
+            await msg.reply("🖼 4️⃣ Channel ki **photo** bhejo (10 ke 10 par "
+                            "yahi lagegi), ya Skip dabao.", reply_markup=kb)
+    elif data == "skip_photo":
+        mode = STATES.get(uid)
+        if isinstance(mode, tuple) and mode[0] == "create_photo":
+            STATES.pop(uid, None)
+            await do_create10(msg, uid, mode[1], mode[2],
+                              query.from_user.username or "", mode[3])
     elif data == "help":
         await msg.reply(HELP_TEXT)
     elif data == "done_mode":
@@ -1288,7 +1365,24 @@ async def state_handler(client, message):
         await message.reply("👇 Neeche button se kaam chuno.",
                             reply_markup=start_keyboard(uid))
         return
-    if mode == "add":
+    if mode == "get_id":
+        STATES.pop(uid, None)
+        origin = getattr(message, "forward_origin", None)
+        chat = None
+        if origin is not None:
+            chat = getattr(origin, "chat", None) or getattr(origin, "sender_chat", None)
+        if chat is not None and getattr(chat, "id", None):
+            uname = getattr(chat, "username", None)
+            await message.reply(
+                f"🆔 **ID mil gayi!**\n"
+                f"📢 {getattr(chat, 'title', '')}\n"
+                f"ID: `{chat.id}`"
+                + (f"\n🔗 https://t.me/{uname}" if uname else ""))
+        else:
+            await message.reply(f"🆔 Tumhari ID: `{uid}`\n"
+                                f"Channel ki ID ke liye us channel ka message "
+                                f"forward karo.")
+    elif mode == "add":
         STATES.pop(uid, None)
         await do_add(client, message, uid)
     elif mode == "create_title":
@@ -1304,14 +1398,43 @@ async def state_handler(client, message):
             f"banenge (jaise @{title[:0]}villanupdates4821, villanupdates7392...).")
     elif isinstance(mode, tuple) and mode[0] == "create_base":
         base = (message.text or "").strip().lstrip("@").lower()
-        if not valid_username(base):
-            await message.reply("❌ Username galat hai. 5-32 character, pehla "
+        if not valid_username(base) or len(base) > 20:
+            await message.reply("❌ Username galat hai. 5-20 character, pehla "
                                 "letter, sirf a-z / 0-9 / _ rakho. Dobara bhejo.")
             return
-        title = mode[1]
+        STATES[uid] = ("create_desc", mode[1], base)
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton(
+            "⏭ Description Skip Karo", callback_data="skip_desc")]])
+        await message.reply(
+            f"✅ Base username: `@{base}`\n\n"
+            f"3️⃣ Channel ki **description** bhejo (10 ke 10 par yahi "
+            f"lagegi), ya Skip dabao.", reply_markup=kb)
+    elif isinstance(mode, tuple) and mode[0] == "create_desc":
+        desc = (message.text or "").strip()
+        if not desc:
+            await message.reply("❌ Description text bhejo, ya Skip dabao.")
+            return
+        STATES[uid] = ("create_photo", mode[1], mode[2], desc[:255])
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton(
+            "⏭ Photo Skip Karo", callback_data="skip_photo")]])
+        await message.reply("🖼 4️⃣ Channel ki **photo** bhejo (10 ke 10 par "
+                            "yahi lagegi), ya Skip dabao.", reply_markup=kb)
+    elif isinstance(mode, tuple) and mode[0] == "create_photo":
+        if not message.photo:
+            await message.reply("❌ Photo bhejo, ya Skip dabao.")
+            return
         STATES.pop(uid, None)
-        await do_create10(message, uid, title, base,
-                          message.from_user.username or "")
+        photo_path = await bot.download_media(message)
+        try:
+            await do_create10(message, uid, mode[1], mode[2],
+                              message.from_user.username or "", mode[3],
+                              photo_path)
+        finally:
+            if photo_path:
+                try:
+                    os.remove(photo_path)
+                except Exception:
+                    pass
     elif mode == "pin" and is_owner(uid):
         if not message.text or message.media:
             await message.reply("❌ Sirf **single text** bhejo. Video/PDF ke sath "
@@ -1319,7 +1442,7 @@ async def state_handler(client, message):
             return
         STATES.pop(uid, None)
         status = await message.reply("📌 Pin ho raha hai sab jagah...")
-        ok, fail, fails = await send_text_pin_all(message.text)
+        ok, fail, fails = await send_text_pin_all(message.text, message.entities)
         text = f"📌 **Pin ho gaya!**\n✅ {ok} jagah pin • ❌ {fail} fail"
         if fails:
             text += "\nFail: " + ", ".join(fails[:10])
@@ -1383,7 +1506,7 @@ async def main():
     try:
         await bot.set_bot_commands([
             BotCommand("start", "Bot shuru karo"),
-            BotCommand("create", "Public channel + group banao"),
+            BotCommand("create", "10 public channel banao"),
             BotCommand("add", "Apna channel/group connect karo"),
             BotCommand("mychats", "Mere connected chats"),
             BotCommand("help", "Help"),
@@ -1393,6 +1516,15 @@ async def main():
         pass
     await restore_db()
     await health_server()
+    if setting_get("live_was_running") == "1" and DRIVE_FOLDER_ID \
+            and YOUTUBE_STREAM_KEY and OWNER_ID:
+        try:
+            status = await bot.send_message(
+                OWNER_ID, "🔴 Bot restart hua tha, live dobara shuru ho raha hai...")
+            LIVE["stopping"] = False
+            LIVE["task"] = asyncio.create_task(live_runner(status))
+        except Exception as e:
+            logger.warning("live auto-restart fail: %s", e)
     asyncio.create_task(daily_scheduler())
     asyncio.create_task(copyright_scheduler())
     print(f"👉 VERSION: {VERSION} | Bot: @{BOT_USERNAME} | "
