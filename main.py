@@ -1,4 +1,4 @@
-# VILLAN PUBLIC BOT v3 (copyright monitor)
+# VILLAN PUBLIC BOT v4 (copyright creator username)
 # Public user command de -> bot auto name/username se public channel + group banaye.
 # Koi bhi apna channel/group add kar sake. Owner main ID se sab connected
 # group/channel par message, pin button se single text pin, aur daily
@@ -35,7 +35,7 @@ logger = logging.getLogger("VILLAN_PUBLIC_BOT")
 logging.getLogger("pyrogram.session.session").setLevel(logging.ERROR)
 logging.getLogger("pyrogram.connection.connection").setLevel(logging.WARNING)
 
-VERSION = "public-v3"
+VERSION = "public-v4"
 API_ID = int(os.environ.get("API_ID", "0") or 0)
 API_HASH = os.environ.get("API_HASH", "")
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
@@ -85,6 +85,9 @@ def db_init():
     CREATE TABLE IF NOT EXISTS copyright_alerts(
         chat_id INTEGER PRIMARY KEY, state TEXT, alerted_at INTEGER);
     """)
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(chats)").fetchall()]
+    if "creator_username" not in cols:
+        conn.execute("ALTER TABLE chats ADD COLUMN creator_username TEXT DEFAULT ''")
     conn.commit()
     conn.close()
 
@@ -108,16 +111,18 @@ def base_username():
     return (setting_get("base_username") or BASE_USERNAME_ENV).strip().lstrip("@").lower()
 
 
-def chat_save(chat_id, title, username, chat_type, source, added_by):
+def chat_save(chat_id, title, username, chat_type, source, added_by, creator_username=""):
     conn = _db()
     conn.execute(
-        "INSERT INTO chats(chat_id,title,username,chat_type,source,added_by,active,created_at) "
-        "VALUES(?,?,?,?,?,?,1,?) ON CONFLICT(chat_id) DO UPDATE SET "
+        "INSERT INTO chats(chat_id,title,username,chat_type,source,added_by,active,created_at,creator_username) "
+        "VALUES(?,?,?,?,?,?,1,?,?) ON CONFLICT(chat_id) DO UPDATE SET "
         "title=excluded.title, username=excluded.username, chat_type=excluded.chat_type, "
         "source=CASE WHEN chats.active=0 THEN excluded.source ELSE chats.source END, "
-        "added_by=CASE WHEN chats.active=0 THEN excluded.added_by ELSE chats.added_by END, active=1",
+        "added_by=CASE WHEN chats.active=0 THEN excluded.added_by ELSE chats.added_by END, "
+        "creator_username=CASE WHEN chats.active=0 OR chats.creator_username='' "
+        "THEN excluded.creator_username ELSE chats.creator_username END, active=1",
         (int(chat_id), title or "", username or "", chat_type, source,
-         int(added_by), int(time.time())))
+         int(added_by), int(time.time()), (creator_username or "").lstrip("@")))
     conn.commit()
     conn.close()
 
@@ -319,7 +324,7 @@ HELP_TEXT = (
 
 
 # ---------------- create flow ----------------
-async def do_create(client, message, uid):
+async def do_create(client, message, uid, creator_username=""):
     base = base_username()
     if not base or not valid_username(base):
         if is_owner(uid):
@@ -364,7 +369,7 @@ async def do_create(client, message, uid):
                              f"(privacy setting check karo, phir owner ko bolo)")
             if OWNER_ID and OWNER_ID != uid:
                 await make_admin(cid, OWNER_ID, full_privileges())
-            chat_save(cid, title, res, kind, "created", uid)
+            chat_save(cid, title, res, kind, "created", uid, creator_username)
             schedule_backup()
             results[kind] = (cid, res, title)
             await asyncio.sleep(3)
@@ -456,7 +461,8 @@ async def do_add(client, message, uid):
             await message.reply("❌ Tum us chat ke admin/owner nahi ho, "
                                 "isliye add nahi kar sakte.")
             return
-    chat_save(chat.id, chat.title or "", chat.username or "", kind, "added", uid)
+    chat_save(chat.id, chat.title or "", chat.username or "", kind, "added", uid,
+              message.from_user.username or "")
     schedule_backup()
     link = f"https://t.me/{chat.username}" if chat.username else str(chat.id)
     await message.reply(f"✅ **Connect ho gaya!**\n{chat.title}\n🔗 {link}\n\n"
@@ -761,6 +767,21 @@ def set_alert_state(chat_id, state):
     conn.close()
 
 
+async def creator_label(c):
+    """Creator ka username (numeric ID nahi). Save na ho to resolve karo."""
+    uname = (c.get("creator_username") or "").lstrip("@")
+    if uname:
+        return f"@{uname}"
+    try:
+        user = await bot.get_chat(c["added_by"])
+        if getattr(user, "username", None):
+            return f"@{user.username}"
+        name = getattr(user, "first_name", "") or "username nahi hai"
+        return name
+    except Exception:
+        return "username nahi mila"
+
+
 async def check_copyright_all():
     """Sab connected channels check karo. Copyright/restriction aaye to
     updates channel me ek baar update karo, roz repeat nahi."""
@@ -803,13 +824,15 @@ async def check_copyright_all():
                      "inaccessible": "❌ Channel access nahi ho raha (band/copyright ho sakta hai)"}[state]
             await post_update(
                 f"{label}\n\n📢 {c['title']}\n🔗 {link}\n"
+                f"👤 Creator: {await creator_label(c)}\n"
                 f"📝 Detail: {detail[:300] if detail else state}\n"
                 f"🕘 Check: {datetime.now(IST).strftime('%d-%m-%Y %H:%M')} IST")
             set_alert_state(c["chat_id"], state)
             schedule_backup()
         elif state == "ok" and prev and prev != "ok":
             link = f"https://t.me/{c['username']}" if c["username"] else str(c["chat_id"])
-            await post_update(f"✅ Channel theek ho gaya\n\n📢 {c['title']}\n🔗 {link}")
+            await post_update(f"✅ Channel theek ho gaya\n\n📢 {c['title']}\n🔗 {link}\n"
+                              f"👤 Creator: {await creator_label(c)}")
             set_alert_state(c["chat_id"], "ok")
             schedule_backup()
         await asyncio.sleep(1)
@@ -866,7 +889,7 @@ async def cancel_handler(client, message):
 
 @bot.on_message(filters.command("create") & filters.private)
 async def create_cmd(client, message):
-    await do_create(client, message, message.from_user.id)
+    await do_create(client, message, message.from_user.id, message.from_user.username or "")
 
 
 @bot.on_message(filters.command(["add", "addchannel"]) & filters.private)
@@ -979,7 +1002,7 @@ async def callbacks(client, query):
     await query.answer()
     msg = query.message
     if data == "create":
-        await do_create(client, msg, uid)
+        await do_create(client, msg, uid, query.from_user.username or "")
     elif data == "add":
         STATES[uid] = "add"
         await msg.reply("➕ Pehle bot ko apne channel/group me **admin** banao "
