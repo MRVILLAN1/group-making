@@ -1,4 +1,4 @@
-# VILLAN PUBLIC BOT v5 (remove copyright delete button)
+# VILLAN PUBLIC BOT v6 (live stream button)
 # Public user command de -> bot auto name/username se public channel + group banaye.
 # Koi bhi apna channel/group add kar sake. Owner main ID se sab connected
 # group/channel par message, pin button se single text pin, aur daily
@@ -17,6 +17,8 @@ import random
 import sqlite3
 import logging
 import asyncio
+import subprocess
+import shutil
 from datetime import datetime, timezone, timedelta
 
 from pyrogram import Client, filters, idle, raw
@@ -35,7 +37,7 @@ logger = logging.getLogger("VILLAN_PUBLIC_BOT")
 logging.getLogger("pyrogram.session.session").setLevel(logging.ERROR)
 logging.getLogger("pyrogram.connection.connection").setLevel(logging.WARNING)
 
-VERSION = "public-v5"
+VERSION = "public-v6"
 API_ID = int(os.environ.get("API_ID", "0") or 0)
 API_HASH = os.environ.get("API_HASH", "")
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
@@ -47,6 +49,9 @@ COOLDOWN_HOURS = float(os.environ.get("CREATE_COOLDOWN_HOURS", "24") or 24)
 DB_FILE = os.environ.get("DB_FILE", "data.db")
 BACKUP_CHAT_ID = int(os.environ.get("BACKUP_CHAT_ID", "0") or 0)
 UPDATES_CHANNEL_ID = int(os.environ.get("UPDATES_CHANNEL_ID", "0") or 0)
+DRIVE_FOLDER_ID = os.environ.get("DRIVE_FOLDER_ID", "")
+YOUTUBE_STREAM_KEY = os.environ.get("YOUTUBE_STREAM_KEY", "")
+VIDEO_DIR = os.environ.get("VIDEO_DIR", "videos")
 IST = timezone(timedelta(hours=5, minutes=30))
 DAILY_SLOTS = [(9, 0), (14, 0), (19, 0)]  # subah 9, dopahar 2, raat 7 IST
 
@@ -60,6 +65,7 @@ CREATE_LOCK = asyncio.Lock()
 BOT_ID = None
 BOT_USERNAME = None
 CREATOR_ID = None
+LIVE = {"task": None, "process": None, "started_at": None, "videos": 0, "stopping": False}
 
 # ---------------- DB ----------------
 _db_lock = asyncio.Lock()
@@ -309,6 +315,8 @@ def start_keyboard(uid):
                      InlineKeyboardButton("📌 Pin", callback_data="pin")])
         rows.append([InlineKeyboardButton("📅 Daily Broadcast Set", callback_data="daily_set"),
                      InlineKeyboardButton("👑 Owner Panel", callback_data="panel")])
+        rows.append([InlineKeyboardButton("🔴 Live Stream Chalao", callback_data="live_start"),
+                     InlineKeyboardButton("⏹ Live Band Karo", callback_data="live_stop")])
     rows.append([InlineKeyboardButton("❓ Help", callback_data="help")])
     return InlineKeyboardMarkup(rows)
 
@@ -891,6 +899,129 @@ async def delete_copyright_channel(chat_id):
     schedule_backup()
     return True, ""
 
+
+# ---------------- YouTube live stream (LIVE-STREAM repo se) ----------------
+def live_running():
+    return LIVE["task"] is not None and not LIVE["task"].done()
+
+
+async def live_download_videos(status_msg):
+    """Google Drive folder se MP4 download karo (pehle se hon to skip)."""
+    os.makedirs(VIDEO_DIR, exist_ok=True)
+    existing = []
+    for root, _dirs, files in os.walk(VIDEO_DIR):
+        existing += [os.path.join(root, f) for f in files if f.lower().endswith(".mp4")]
+    if existing:
+        return sorted(existing)
+    try:
+        import gdown
+    except ImportError:
+        raise RuntimeError("gdown install nahi hai (requirements check karo)")
+    await status_msg.edit("🔴 **Live taiyaar ho raha hai**\n"
+                          "Google Drive se videos download ho rahe hain...")
+    loop = asyncio.get_event_loop()
+    await loop.run_in_executor(None, lambda: gdown.download_folder(
+        id=DRIVE_FOLDER_ID, output=VIDEO_DIR, quiet=True,
+        use_cookies=False, remaining_ok=True))
+    videos = []
+    for root, _dirs, files in os.walk(VIDEO_DIR):
+        videos += [os.path.join(root, f) for f in files if f.lower().endswith(".mp4")]
+    return sorted(videos)
+
+
+async def live_runner(status_msg):
+    """ffmpeg se YouTube live loop chalao, band ho to 10 sec me restart.
+    Stream key kabhi log/message me nahi dikhegi."""
+    try:
+        videos = await live_download_videos(status_msg)
+        if not videos:
+            await status_msg.edit("❌ Drive folder me koi MP4 video nahi mila. "
+                                  "Live band hai.")
+            return
+        playlist = os.path.join(VIDEO_DIR, "playlist.txt")
+        with open(playlist, "w", encoding="utf-8") as f:
+            for v in videos:
+                path = os.path.abspath(v).replace("\\", "\\\\").replace("'", "\\'")
+                f.write(f"file '{path}'\n")
+        LIVE["videos"] = len(videos)
+        LIVE["started_at"] = datetime.now(IST).strftime("%d-%m-%Y %H:%M")
+        command = ["ffmpeg", "-re", "-stream_loop", "-1", "-f", "concat",
+                   "-safe", "0", "-i", playlist, "-c", "copy",
+                   "-max_muxing_queue_size", "1024", "-f", "flv",
+                   f"rtmp://a.rtmp.youtube.com/live2/{YOUTUBE_STREAM_KEY}"]
+        await status_msg.edit(
+            f"🔴 **YouTube LIVE chal gaya!**\n🎬 Videos loop me: `{len(videos)}`\n"
+            f"🕘 Shuru: {LIVE['started_at']} IST\n"
+            f"Band karne ke liye Owner Panel me ⏹ Live Band Karo dabao.")
+        while not LIVE["stopping"]:
+            proc = await asyncio.create_subprocess_exec(
+                *command, stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT)
+            LIVE["process"] = proc
+            async for raw_line in proc.stdout:
+                line = raw_line.decode(errors="ignore")
+                if YOUTUBE_STREAM_KEY:
+                    line = line.replace(YOUTUBE_STREAM_KEY, "***")
+                if "error" in line.lower() or "failed" in line.lower():
+                    logger.warning("ffmpeg: %s", line.strip()[:300])
+            await proc.wait()
+            LIVE["process"] = None
+            if LIVE["stopping"]:
+                break
+            logger.warning("ffmpeg ruk gaya, 10 sec me restart")
+            await asyncio.sleep(10)
+    except asyncio.CancelledError:
+        pass
+    except Exception as e:
+        logger.warning("live stream error: %s", e)
+        try:
+            await status_msg.edit(f"❌ Live band ho gaya: {e}")
+        except Exception:
+            pass
+    finally:
+        if LIVE["process"] is not None:
+            try:
+                LIVE["process"].terminate()
+            except Exception:
+                pass
+        LIVE["process"] = None
+        LIVE["task"] = None
+        LIVE["stopping"] = False
+
+
+async def live_start(message):
+    if live_running():
+        await message.reply(f"🔴 Live pehle se chal raha hai "
+                            f"({LIVE['started_at']} IST se, {LIVE['videos']} videos loop me).")
+        return
+    if not DRIVE_FOLDER_ID or not YOUTUBE_STREAM_KEY:
+        await message.reply("❌ Env missing hai: `DRIVE_FOLDER_ID` aur "
+                            "`YOUTUBE_STREAM_KEY` dalo, phir live chalega.")
+        return
+    if not shutil.which("ffmpeg"):
+        await message.reply("❌ Server par ffmpeg nahi hai. Dockerfile wala "
+                            "deploy use karo, usme ffmpeg hai.")
+        return
+    status = await message.reply("🔴 **Live shuru ho raha hai...**")
+    LIVE["stopping"] = False
+    LIVE["task"] = asyncio.create_task(live_runner(status))
+
+
+async def live_stop(message):
+    if not live_running():
+        await message.reply("⏹ Live chal hi nahi raha hai.")
+        return
+    LIVE["stopping"] = True
+    if LIVE["process"] is not None:
+        try:
+            LIVE["process"].terminate()
+        except Exception:
+            pass
+    if LIVE["task"] is not None:
+        LIVE["task"].cancel()
+    await message.reply("⏹ **Live band kar diya.**")
+
+
 # ---------------- handlers ----------------
 @bot.on_message(filters.command("start") & filters.private)
 async def start_handler(client, message):
@@ -958,7 +1089,8 @@ async def owner_panel(message):
             f"🔤 Base username: `@{base_username() or 'set nahi hai'}`\n"
             f"📅 Daily broadcast: `{'set hai (9, 2, raat 7)' if daily else 'set nahi hai'}`\n"
             f"©️ Updates channel: `{'set hai' if UPDATES_CHANNEL_ID else 'env me UPDATES_CHANNEL_ID nahi hai'}`\n"
-            f"©️ Copyright last check: `{setting_get('copyright_last_check') or 'abhi nahi hua'}`")
+            f"©️ Copyright last check: `{setting_get('copyright_last_check') or 'abhi nahi hua'}`\n"
+            f"🔴 YouTube Live: `{'CHAL RAHA hai ' + str(LIVE['started_at']) + ' IST se' if live_running() else 'band hai'}`")
     kb = InlineKeyboardMarkup([
         [InlineKeyboardButton("📢 Broadcast", callback_data="broadcast"),
          InlineKeyboardButton("📌 Pin", callback_data="pin")],
@@ -968,6 +1100,8 @@ async def owner_panel(message):
          InlineKeyboardButton("📋 Sab Connected", callback_data="list_all")],
         [InlineKeyboardButton("©️ Copyright Check Abhi", callback_data="copyright_check"),
          InlineKeyboardButton("🗑 Remove Copyright", callback_data="remove_copyright")],
+        [InlineKeyboardButton("🔴 Live Stream Chalao", callback_data="live_start"),
+         InlineKeyboardButton("⏹ Live Band Karo", callback_data="live_stop")],
     ])
     await message.reply(text, reply_markup=kb)
 
@@ -1090,7 +1224,8 @@ async def callbacks(client, query):
         STATES.pop(uid, None)
         await msg.reply("✅ Mode band ho gaya.", reply_markup=start_keyboard(uid))
     elif data in ("broadcast", "pin", "daily_set", "daily_off", "panel",
-                  "set_base", "list_all", "copyright_check", "remove_copyright"):
+                  "set_base", "list_all", "copyright_check", "remove_copyright",
+                  "live_start", "live_stop"):
         if not is_owner(uid):
             await msg.reply("❌ Ye sirf owner ke liye hai.")
             return
@@ -1107,6 +1242,10 @@ async def callbacks(client, query):
             await owner_panel(msg)
         elif data == "set_base":
             await ask_set_base(msg, uid)
+        elif data == "live_start":
+            await live_start(msg)
+        elif data == "live_stop":
+            await live_stop(msg)
         elif data == "remove_copyright":
             rows = copyright_channels()
             if not rows:

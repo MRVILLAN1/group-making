@@ -1,4 +1,4 @@
-# VILLAN PUBLIC BOT (public-v5)
+# VILLAN PUBLIC BOT (public-v6)
 
 Public channel + group banane, connect karne aur sab par broadcast/pin karne wala bot.
 
@@ -21,6 +21,8 @@ Public channel + group banane, connect karne aur sab par broadcast/pin karne wal
 7. **Daily broadcast**: owner button se ek message set kare, wahi roz
    **subah 9, dopahar 2, raat 7 (IST)** sare channels me automatic jata hai.
 
+8. **YouTube Live Stream** (LIVE-STREAM repo se): Owner Panel / menu me **🔴 Live Stream Chalao** button hai. Google Drive folder ke MP4 videos loop me YouTube live chalega, **⏹ Live Band Karo** se band hoga. Sirf owner chala sakta hai. Env: `DRIVE_FOLDER_ID`, `YOUTUBE_STREAM_KEY` (key kabhi log me nahi dikhti). Server par ffmpeg chahiye (Dockerfile me hai).
+
 ## Zaroori baat (sach)
 
 - Channel/group **bot se nahi banta**. `SESSION_STRING` wale **dusre account** se banta hai,
@@ -42,6 +44,7 @@ Public channel + group banane, connect karne aur sab par broadcast/pin karne wal
 | `OWNER_ID` | Tumhari main ID ka numeric ID |
 | `BASE_USERNAME` | Tumhara 1 username, usi se milte-julte banenge (bot ke Owner Panel se bhi set hota hai) |
 | `PORT` | Health server port (default 8000) |
+| `DRIVE_FOLDER_ID` / `YOUTUBE_STREAM_KEY` | YouTube live ke liye Drive folder ID aur stream key |
 | `UPDATES_CHANNEL_ID` | Updates channel ID jahan copyright update jayega (bot ko wahan admin banao) |
 | `BACKUP_CHAT_ID` | Private channel ID jahan bot admin ho — data.db backup wahan jayega, redeploy par restore hoga |
 
@@ -52,7 +55,7 @@ pip install -r requirements.txt
 python main.py
 ```
 
-Log me `VERSION: public-v5` dikhe to bot chal gaya.
+Log me `VERSION: public-v6` dikhe to bot chal gaya.
 
 ## Commands
 
