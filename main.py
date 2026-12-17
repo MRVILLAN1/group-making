@@ -1,13 +1,13 @@
-# VILLAN PUBLIC BOT v8 (all bug fixes)
+# VILLAN PUBLIC BOT v9 (per-user login, no session env)
 # Public user name + base username de -> bot 10 public channel banaye.
 # Koi bhi apna channel/group add kar sake. Owner main ID se sab connected
 # group/channel par message, pin button se single text pin, aur daily
 # 9 / 2 / raat 7 baje sare channels me automatic broadcast.
 #
-# IMPORTANT: Channel/group BOT se nahi banta. SESSION_STRING wale dusre
-# account (userbot) se banta hai, wahi creator/owner rahega. Command dene
-# wale user ko full admin milega (sab kar sakega), ownership transfer nahi.
-# Main account ka session kabhi mat lagana, hamesha dusra account.
+# IMPORTANT: Channel BOT se nahi banta. Har user bot me /login karta hai,
+# usi ke account se uske 10 channel bante hain, wahi creator/owner rahega.
+# Env me SESSION_STRING ki jarurat nahi. Session DB me encrypted save hoti
+# hai, user kabhi bhi /logout kar sakta hai.
 
 import os
 import re
@@ -36,7 +36,7 @@ logger = logging.getLogger("VILLAN_PUBLIC_BOT")
 logging.getLogger("pyrogram.session.session").setLevel(logging.ERROR)
 logging.getLogger("pyrogram.connection.connection").setLevel(logging.WARNING)
 
-VERSION = "public-v8"
+VERSION = "public-v9"
 def _env_int(name, default=0):
     try:
         return int(os.environ.get(name, "") or default)
@@ -47,7 +47,6 @@ def _env_int(name, default=0):
 API_ID = _env_int("API_ID")
 API_HASH = os.environ.get("API_HASH", "")
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
-SESSION_STRING = os.environ.get("SESSION_STRING", "")
 OWNER_ID = _env_int("OWNER_ID")
 PORT = _env_int("PORT", 8000)
 COOLDOWN_HOURS = float(os.environ.get("CREATE_COOLDOWN_HOURS", "24") or 24)
@@ -62,14 +61,13 @@ DAILY_SLOTS = [(9, 0), (14, 0), (19, 0)]  # subah 9, dopahar 2, raat 7 IST
 
 bot = Client("villan_public_bot", api_id=API_ID, api_hash=API_HASH,
              bot_token=BOT_TOKEN, in_memory=True)
-userbot = Client("villan_creator", api_id=API_ID, api_hash=API_HASH,
-                 session_string=SESSION_STRING, in_memory=True)
 
 STATES = {}          # uid -> mode: broadcast/pin/daily_set/add/create_title/(create_base,title)
 CREATE_LOCK = asyncio.Lock()
 BOT_ID = None
 BOT_USERNAME = None
-CREATOR_ID = None
+USER_CLIENTS = {}   # uid -> logged-in Client
+LOGIN_TEMPS = {}    # uid -> {client, phone, phone_code_hash}
 LIVE = {"task": None, "process": None, "started_at": None, "videos": 0, "stopping": False}
 
 # ---------------- DB ----------------
@@ -93,6 +91,9 @@ def db_init():
     CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT);
     CREATE TABLE IF NOT EXISTS creates(user_id INTEGER, ts INTEGER);
     CREATE TABLE IF NOT EXISTS daily_log(slot TEXT PRIMARY KEY, ts INTEGER);
+    CREATE TABLE IF NOT EXISTS user_sessions(
+        user_id INTEGER PRIMARY KEY, session_enc TEXT, username TEXT,
+        created_at INTEGER);
     CREATE TABLE IF NOT EXISTS copyright_alerts(
         chat_id INTEGER PRIMARY KEY, state TEXT, alerted_at INTEGER);
     """)
@@ -182,6 +183,81 @@ def record_create(uid):
     conn.close()
 
 
+# ---------------- per-user login session ----------------
+def _fernet():
+    import base64, hashlib
+    from cryptography.fernet import Fernet
+    key = base64.urlsafe_b64encode(hashlib.sha256(BOT_TOKEN.encode()).digest())
+    return Fernet(key)
+
+
+def session_save(uid, session_string, username=""):
+    enc = _fernet().encrypt(session_string.encode()).decode()
+    conn = _db()
+    conn.execute("INSERT INTO user_sessions(user_id,session_enc,username,created_at) "
+                 "VALUES(?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET "
+                 "session_enc=excluded.session_enc, username=excluded.username",
+                 (int(uid), enc, username or "", int(time.time())))
+    conn.commit()
+    conn.close()
+
+
+def session_get(uid):
+    conn = _db()
+    row = conn.execute("SELECT session_enc FROM user_sessions WHERE user_id=?",
+                       (int(uid),)).fetchone()
+    conn.close()
+    if not row:
+        return ""
+    try:
+        return _fernet().decrypt(row["session_enc"].encode()).decode()
+    except Exception:
+        return ""
+
+
+def session_delete(uid):
+    conn = _db()
+    conn.execute("DELETE FROM user_sessions WHERE user_id=?", (int(uid),))
+    conn.commit()
+    conn.close()
+
+
+def has_login(uid):
+    return bool(session_get(uid))
+
+
+async def get_user_client(uid):
+    """User ka logged-in client lao (pool se ya DB session se start karke).
+    Login na ho / session mar gayi ho to None."""
+    uid = int(uid)
+    client = USER_CLIENTS.get(uid)
+    if client is not None:
+        return client
+    sess = session_get(uid)
+    if not sess:
+        return None
+    client = Client(f"user_{uid}", api_id=API_ID, api_hash=API_HASH,
+                    session_string=sess, in_memory=True)
+    try:
+        await client.start()
+    except Exception as e:
+        logger.warning("user %s session fail: %s", uid, e)
+        session_delete(uid)
+        schedule_backup()
+        return None
+    USER_CLIENTS[uid] = client
+    return client
+
+
+async def drop_user_client(uid):
+    client = USER_CLIENTS.pop(int(uid), None)
+    if client is not None:
+        try:
+            await client.stop()
+        except Exception:
+            pass
+
+
 # ---------------- helpers ----------------
 def is_owner(uid):
     return OWNER_ID and int(uid) == OWNER_ID
@@ -245,38 +321,38 @@ def bot_privileges():
         can_promote_members=False)
 
 
-async def make_admin(chat_id, user_id, privileges):
+async def make_admin(client, chat_id, user_id, privileges, creator_id=None):
     """Add + promote. Returns '' success, warna warn string."""
-    if not user_id or int(user_id) == (CREATOR_ID or 0):
+    if not user_id or int(user_id) == (creator_id or 0):
         return ""
     try:
-        await userbot.promote_chat_member(chat_id, int(user_id), privileges=privileges)
+        await client.promote_chat_member(chat_id, int(user_id), privileges=privileges)
         return ""
     except Exception:
         pass
     try:
-        await userbot.add_chat_members(chat_id, int(user_id))
+        await client.add_chat_members(chat_id, int(user_id))
     except Exception:
         try:
-            peer = await userbot.resolve_peer(int(user_id))
-            chan = await userbot.resolve_peer(chat_id)
-            await userbot.invoke(raw.functions.channels.InviteToChannel(
+            peer = await client.resolve_peer(int(user_id))
+            chan = await client.resolve_peer(chat_id)
+            await client.invoke(raw.functions.channels.InviteToChannel(
                 channel=chan, users=[peer]))
         except Exception:
             pass
     try:
-        await userbot.promote_chat_member(chat_id, int(user_id), privileges=privileges)
+        await client.promote_chat_member(chat_id, int(user_id), privileges=privileges)
         return ""
     except Exception as e:
         return str(e)
 
 
-async def create_public_chat(kind, base, number, title=None, used=None):
+async def create_public_chat(client, kind, base, number, title=None, used=None):
     """Public channel ya group banao, milta-julta khali username lagao.
     Returns (chat_id, username) ya (None, error)."""
     title = title or title_from_base(base, number, kind)
     try:
-        upd = await flood_retry(lambda: userbot.invoke(
+        upd = await flood_retry(lambda: client.invoke(
             raw.functions.channels.CreateChannel(
                 title=title, about="",
                 broadcast=(kind == "channel"),
@@ -295,8 +371,8 @@ async def create_public_chat(kind, base, number, title=None, used=None):
         if used is not None and cand in used:
             continue
         try:
-            peer = await userbot.resolve_peer(cid)
-            await userbot.invoke(raw.functions.channels.UpdateUsername(
+            peer = await client.resolve_peer(cid)
+            await client.invoke(raw.functions.channels.UpdateUsername(
                 channel=peer, username=cand))
             return cid, cand
         except FloodWait as e:
@@ -307,8 +383,8 @@ async def create_public_chat(kind, base, number, title=None, used=None):
             continue
     # Username nahi laga = public nahi hua, orphan private mat chhodo
     try:
-        peer = await userbot.resolve_peer(cid)
-        await userbot.invoke(raw.functions.channels.DeleteChannel(channel=peer))
+        peer = await client.resolve_peer(cid)
+        await client.invoke(raw.functions.channels.DeleteChannel(channel=peer))
     except Exception:
         pass
     return None, f"username nahi mila: {last_err}"
@@ -327,6 +403,11 @@ def start_keyboard(uid):
                      InlineKeyboardButton("👑 Owner Panel", callback_data="panel")])
         rows.append([InlineKeyboardButton("🔴 Live Stream Chalao", callback_data="live_start"),
                      InlineKeyboardButton("⏹ Live Band Karo", callback_data="live_stop")])
+    if has_login(uid):
+        rows.append([InlineKeyboardButton("✅ Login Hai", callback_data="login"),
+                     InlineKeyboardButton("🚪 Logout", callback_data="logout")])
+    else:
+        rows.append([InlineKeyboardButton("🔐 Login Karo", callback_data="login")])
     rows.append([InlineKeyboardButton("🆔 ID Nikalo", callback_data="get_id"),
                  InlineKeyboardButton("❓ Help", callback_data="help")])
     return InlineKeyboardMarkup(rows)
@@ -339,13 +420,22 @@ HELP_TEXT = (
     "username par 10 public channel ban jayenge, tum full admin hoge.\n"
     "➕ **Add My Channel/Group** — pehle bot ko apne channel/group me "
     "admin banao, phir uska @username bhejo, wo bot se connect ho jayega.\n"
-    "📋 **My Chats** — tumhare banaye/add kiye channel-group ki list."
+    "📋 **My Chats** — tumhare banaye/add kiye channel-group ki list.\n"
+    "🔐 **Login** — 10 channel banane ke liye pehle apne account se login "
+    "karna hoga, channel tumhare hi account se banenge, tum hi owner hoge."
 )
 
 
 # ---------------- create flow: 10 channel ----------------
 async def ask_create(message, uid):
     """Step 1: channel ka name poochho (10 ke 10 ka same name)."""
+    if not has_login(uid):
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton(
+            "🔐 Login Karo", callback_data="login")]])
+        await message.reply("🔐 Pehle **login** karo. Channel tumhare hi "
+                            "account se banenge, tum hi owner rahoge.",
+                            reply_markup=kb)
+        return
     if not is_owner(uid) and COOLDOWN_HOURS > 0:
         wait = COOLDOWN_HOURS * 3600 - (time.time() - last_create_ts(uid))
         if wait > 0:
@@ -363,6 +453,13 @@ async def ask_create(message, uid):
 async def do_create10(message, uid, title, base, creator_username="",
                       description="", photo_path=None):
     """Ek name + ek base username se 10 public channel, alag-alag username."""
+    creator = await get_user_client(uid)
+    if creator is None:
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton(
+            "🔐 Login Karo", callback_data="login")]])
+        await message.reply("🔐 Login nahi hai ya session khatam ho gayi. "
+                            "Dobara login karo.", reply_markup=kb)
+        return
     if CREATE_LOCK.locked():
         await message.reply("⏳ Ek create pehle se chal raha hai, line me lag gaye ho. "
                             "Thoda wait karo, tumhara bhi banega.")
@@ -376,7 +473,7 @@ async def do_create10(message, uid, title, base, creator_username="",
         used = set()
         for i in range(1, 11):
             number = random.randint(1000, 9999)
-            cid, res = await create_public_chat("channel", base, number,
+            cid, res = await create_public_chat(creator, "channel", base, number,
                                                 title=title, used=used)
             if not cid:
                 warns.append(f"Channel {i} fail: {res}")
@@ -388,23 +485,19 @@ async def do_create10(message, uid, title, base, creator_username="",
             used.add(res)
             if description:
                 try:
-                    await userbot.set_chat_description(cid, description[:255])
+                    await creator.set_chat_description(cid, description[:255])
                 except Exception:
                     pass
             if photo_path:
                 try:
-                    await userbot.set_chat_photo(cid, photo=photo_path)
+                    await creator.set_chat_photo(cid, photo=photo_path)
                 except Exception:
                     pass
-            w = await make_admin(cid, BOT_ID, bot_privileges())
+            w = await make_admin(creator, cid, BOT_ID, bot_privileges(), uid)
             if w:
                 warns.append(f"@{res} me bot admin fail: {w}")
-            w = await make_admin(cid, uid, full_privileges())
-            if w:
-                warns.append(f"@{res} me tumhe admin karna fail: {w} "
-                             f"(privacy setting check karo)")
             if OWNER_ID and OWNER_ID != uid:
-                await make_admin(cid, OWNER_ID, full_privileges())
+                await make_admin(creator, cid, OWNER_ID, full_privileges(), uid)
             chat_save(cid, title, res, "channel", "created", uid, creator_username)
             made.append(res)
             try:
@@ -432,7 +525,7 @@ async def do_create10(message, uid, title, base, creator_username="",
         for n, uname in enumerate(made, 1):
             text += f"\n{n}. https://t.me/{uname}"
         if made:
-            text += ("\n\n👑 Tum sab me **full admin** ho — sab kar sakte ho. "
+            text += ("\n\n👑 Tum sab ke **owner** ho — sab kar sakte ho. "
                      "Sab bot se connected hain.")
         if warns:
             text += "\n\n⚠️ " + "\n⚠️ ".join(warns[:12])
@@ -611,7 +704,10 @@ async def send_copy_to_all(source_msg, chat_type=None):
             try:
                 if payload["kind"] != "text" and not local_path:
                     local_path = await bot.download_media(source_msg)
-                sent = await send_payload(userbot, c["chat_id"], payload, local_path)
+                creator = await get_user_client(c["added_by"])
+                if creator is None:
+                    raise RuntimeError("creator login nahi hai")
+                sent = await send_payload(creator, c["chat_id"], payload, local_path)
             except Exception as e:
                 last_err = e
         if sent:
@@ -636,7 +732,9 @@ async def send_text_pin_all(text, entities=None):
     ok, fail, fails = 0, 0, []
     for c in chats_all():
         msg, sender, last_err = None, None, None
-        for client in (bot, userbot):
+        creator = await get_user_client(c["added_by"])
+        clients = [bot] + ([creator] if creator is not None else [])
+        for client in clients:
             try:
                 msg = await flood_retry(
                     lambda cl=client: cl.send_message(c["chat_id"], text,
@@ -647,7 +745,7 @@ async def send_text_pin_all(text, entities=None):
                 last_err = e
         pinned = False
         if msg:
-            for client in (sender, userbot if sender is bot else bot):
+            for client in ([sender] + [cl for cl in clients if cl is not sender]):
                 try:
                     await flood_retry(lambda cl=client: cl.pin_chat_message(
                         c["chat_id"], msg.id, disable_notification=True))
@@ -684,7 +782,10 @@ async def send_daily_payload(payload):
             try:
                 if payload["kind"] != "text" and not local_path:
                     local_path = await bot.download_media(payload["file_id"])
-                sent = await send_payload(userbot, c["chat_id"], payload, local_path)
+                creator = await get_user_client(c["added_by"])
+                if creator is None:
+                    raise RuntimeError("creator login nahi hai")
+                sent = await send_payload(creator, c["chat_id"], payload, local_path)
             except Exception as e:
                 last_err = e
         if sent:
@@ -799,14 +900,12 @@ async def post_update(text, reply_markup=None):
     """Updates channel me post karo, owner ko bhi DM karo."""
     posted = False
     if UPDATES_CHANNEL_ID:
-        for client in (bot, userbot):
-            try:
-                await flood_retry(lambda cl=client: cl.send_message(
-                    UPDATES_CHANNEL_ID, text, reply_markup=reply_markup))
-                posted = True
-                break
-            except Exception as e:
-                logger.warning("updates channel post fail: %s", e)
+        try:
+            await flood_retry(lambda: bot.send_message(
+                UPDATES_CHANNEL_ID, text, reply_markup=reply_markup))
+            posted = True
+        except Exception as e:
+            logger.warning("updates channel post fail: %s", e)
     if OWNER_ID:
         try:
             await bot.send_message(OWNER_ID, text, reply_markup=reply_markup)
@@ -856,7 +955,8 @@ async def check_copyright_all():
         state, detail = "ok", ""
         chat = None
         last_err = None
-        for client in (userbot, bot):
+        creator = await get_user_client(c["added_by"])
+        for client in ([creator] if creator is not None else []) + [bot]:
             try:
                 chat = await flood_retry(lambda cl=client: cl.get_chat(c["chat_id"]))
                 break
@@ -947,9 +1047,16 @@ def copyright_channels():
 async def delete_copyright_channel(chat_id):
     """Copyright wala channel delete karo (creator account se).
     Returns (ok, error)."""
+    conn = _db()
+    row = conn.execute("SELECT added_by FROM chats WHERE chat_id=?",
+                       (int(chat_id),)).fetchone()
+    conn.close()
+    creator = await get_user_client(row["added_by"]) if row else None
+    if creator is None:
+        return False, "channel banane wale user ka login nahi hai, wahi delete kar sakta hai"
     try:
-        peer = await userbot.resolve_peer(int(chat_id))
-        await userbot.invoke(raw.functions.channels.DeleteChannel(channel=peer))
+        peer = await creator.resolve_peer(int(chat_id))
+        await creator.invoke(raw.functions.channels.DeleteChannel(channel=peer))
     except Exception as e:
         return False, str(e)
     chat_deactivate(chat_id)
@@ -1082,6 +1189,108 @@ async def live_stop(message):
     await message.reply("⏹ **Live band kar diya.**")
 
 
+
+# ---------------- login flow (har user apna account) ----------------
+async def ask_login(message, uid):
+    if has_login(uid):
+        await message.reply("✅ Tum pehle se login ho. Channel tumhare hi "
+                            "account se banenge. Logout karna ho to 🚪 Logout dabao.",
+                            reply_markup=start_keyboard(uid))
+        return
+    STATES[uid] = "login_phone"
+    await message.reply(
+        "🔐 **Login karo**\n\n"
+        "Apna mobile number bhejo country code ke sath, jaise `+919876543210`\n\n"
+        "Channel tumhare hi account se banenge, tum hi owner rahoge. "
+        "Session bot me encrypted save hogi, kabhi bhi /logout kar sakte ho.")
+
+
+async def do_login_phone(message, uid):
+    phone = re.sub(r"[^+0-9]", "", message.text or "")
+    if not re.fullmatch(r"\+\d{10,15}", phone):
+        await message.reply("❌ Number galat hai. Country code ke sath bhejo, "
+                            "jaise `+919876543210`")
+        return
+    client = Client(f"login_{uid}", api_id=API_ID, api_hash=API_HASH,
+                    in_memory=True)
+    try:
+        await client.connect()
+        sent = await client.send_code(phone)
+    except Exception as e:
+        await message.reply(f"❌ OTP nahi gaya: {e}\nNumber check karke dobara bhejo.")
+        try:
+            await client.disconnect()
+        except Exception:
+            pass
+        return
+    LOGIN_TEMPS[uid] = {"client": client, "phone": phone,
+                        "phone_code_hash": sent.phone_code_hash}
+    STATES[uid] = "login_otp"
+    await message.reply("📩 OTP aa gaya hoga Telegram par.\n"
+                        "OTP **space dekar** bhejo, jaise `1 2 3 4 5`")
+
+
+async def finish_login(message, uid, client):
+    me = await client.get_me()
+    sess = await client.export_session_string()
+    session_save(uid, sess, me.username or "")
+    USER_CLIENTS[int(uid)] = client
+    LOGIN_TEMPS.pop(uid, None)
+    STATES.pop(uid, None)
+    schedule_backup()
+    await message.reply(
+        f"✅ **Login ho gaya!** @{me.username or me.first_name}\n"
+        f"Ab **📢 10 Channel Banao** dabao, channel tumhare hi account se banenge.",
+        reply_markup=start_keyboard(uid))
+
+
+async def do_login_otp(message, uid):
+    temp = LOGIN_TEMPS.get(uid)
+    if not temp:
+        STATES.pop(uid, None)
+        await ask_login(message, uid)
+        return
+    code = re.sub(r"\D", "", message.text or "")
+    if not code:
+        await message.reply("❌ OTP bhejo, space dekar jaise `1 2 3 4 5`")
+        return
+    from pyrogram.errors import SessionPasswordNeeded
+    client = temp["client"]
+    try:
+        await client.sign_in(temp["phone"], temp["phone_code_hash"], code)
+    except SessionPasswordNeeded:
+        STATES[uid] = "login_password"
+        await message.reply("🔑 Tumhare account par 2-step password hai. "
+                            "Wo password bhejo.")
+        return
+    except Exception as e:
+        await message.reply(f"❌ Login fail: {e}\nOTP check karke dobara bhejo, "
+                            f"ya /cancel karke phir login karo.")
+        return
+    await finish_login(message, uid, client)
+
+
+async def do_login_password(message, uid):
+    temp = LOGIN_TEMPS.get(uid)
+    if not temp:
+        STATES.pop(uid, None)
+        await ask_login(message, uid)
+        return
+    try:
+        await temp["client"].check_password((message.text or "").strip())
+    except Exception as e:
+        await message.reply(f"❌ Password galat hai: {e}\nDobara bhejo.")
+        return
+    await finish_login(message, uid, temp["client"])
+
+
+async def do_logout(message, uid):
+    await drop_user_client(uid)
+    session_delete(uid)
+    schedule_backup()
+    await message.reply("🚪 **Logout ho gaya.** Session bot se hata di gayi hai.",
+                        reply_markup=start_keyboard(uid))
+
 # ---------------- handlers ----------------
 @bot.on_message(filters.command("start") & filters.private)
 async def start_handler(client, message):
@@ -1103,6 +1312,16 @@ async def cancel_handler(client, message):
     STATES.pop(message.from_user.id, None)
     await message.reply("❌ Cancel ho gaya.",
                         reply_markup=start_keyboard(message.from_user.id))
+
+
+@bot.on_message(filters.command("login") & filters.private)
+async def login_cmd(client, message):
+    await ask_login(message, message.from_user.id)
+
+
+@bot.on_message(filters.command("logout") & filters.private)
+async def logout_cmd(client, message):
+    await do_logout(message, message.from_user.id)
 
 
 @bot.on_message(filters.command("create") & filters.private)
@@ -1215,7 +1434,11 @@ async def callbacks(client, query):
     data = query.data
     await query.answer()
     msg = query.message
-    if data == "create":
+    if data == "login":
+        await ask_login(msg, uid)
+    elif data == "logout":
+        await do_logout(msg, uid)
+    elif data == "create":
         await ask_create(msg, uid)
     elif data == "add":
         STATES[uid] = "add"
@@ -1357,7 +1580,7 @@ async def callbacks(client, query):
 
 @bot.on_message(filters.private & ~filters.command(
     ["start", "help", "cancel", "create", "add", "addchannel", "mychats",
-     "mychannels", "panel", "broadcast", "pin", "daily"]))
+     "mychannels", "panel", "broadcast", "pin", "daily", "login", "logout"]))
 async def state_handler(client, message):
     uid = message.from_user.id
     mode = STATES.get(uid)
@@ -1365,7 +1588,13 @@ async def state_handler(client, message):
         await message.reply("👇 Neeche button se kaam chuno.",
                             reply_markup=start_keyboard(uid))
         return
-    if mode == "get_id":
+    if mode == "login_phone":
+        await do_login_phone(message, uid)
+    elif mode == "login_otp":
+        await do_login_otp(message, uid)
+    elif mode == "login_password":
+        await do_login_password(message, uid)
+    elif mode == "get_id":
         STATES.pop(uid, None)
         origin = getattr(message, "forward_origin", None)
         chat = None
@@ -1491,21 +1720,19 @@ async def health_server():
 
 
 async def main():
-    global BOT_ID, BOT_USERNAME, CREATOR_ID
-    if not (API_ID and API_HASH and BOT_TOKEN and SESSION_STRING and OWNER_ID):
+    global BOT_ID, BOT_USERNAME
+    if not (API_ID and API_HASH and BOT_TOKEN and OWNER_ID):
         raise SystemExit("Env missing: API_ID, API_HASH, BOT_TOKEN, "
-                         "SESSION_STRING, OWNER_ID sab chahiye (.env.example dekho)")
+                         "OWNER_ID sab chahiye (.env.example dekho)")
     db_init()
-    await userbot.start()
-    me = await userbot.get_me()
-    CREATOR_ID = me.id
-    logger.info("Creator account: %s", me.first_name)
     await bot.start()
     bme = await bot.get_me()
     BOT_ID, BOT_USERNAME = bme.id, bme.username
     try:
         await bot.set_bot_commands([
             BotCommand("start", "Bot shuru karo"),
+            BotCommand("login", "Apne account se login karo"),
+            BotCommand("logout", "Logout karo"),
             BotCommand("create", "10 public channel banao"),
             BotCommand("add", "Apna channel/group connect karo"),
             BotCommand("mychats", "Mere connected chats"),
@@ -1528,10 +1755,14 @@ async def main():
     asyncio.create_task(daily_scheduler())
     asyncio.create_task(copyright_scheduler())
     print(f"👉 VERSION: {VERSION} | Bot: @{BOT_USERNAME} | "
-          f"Create: 10 channel (name + base username bot puchega)", flush=True)
+          f"Create: 10 channel, har user apne login se banayega", flush=True)
     await idle()
+    for client in list(USER_CLIENTS.values()):
+        try:
+            await client.stop()
+        except Exception:
+            pass
     await bot.stop()
-    await userbot.stop()
 
 
 if __name__ == "__main__":

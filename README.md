@@ -1,4 +1,4 @@
-# VILLAN PUBLIC BOT (public-v8)
+# VILLAN PUBLIC BOT (public-v9)
 
 Public channel + group banane, connect karne aur sab par broadcast/pin karne wala bot.
 
@@ -23,6 +23,8 @@ Public channel + group banane, connect karne aur sab par broadcast/pin karne wal
 
 8. **YouTube Live Stream** (LIVE-STREAM repo se): Owner Panel / menu me **🔴 Live Stream Chalao** button hai. Google Drive folder ke MP4 videos loop me YouTube live chalega, **⏹ Live Band Karo** se band hoga. Sirf owner chala sakta hai. Env: `DRIVE_FOLDER_ID`, `YOUTUBE_STREAM_KEY` (key kabhi log me nahi dikhti). Server par ffmpeg chahiye (Dockerfile me hai).
 
+9. **Per-user Login** — env me session nahi dalna. Har user bot me 🔐 Login karke apne account se login karega (number + OTP), usi ke account se uske 10 channel banenge, wahi owner hoga. Session DB me encrypted save hoti hai, /logout kabhi bhi.
+
 ## Zaroori baat (sach)
 
 - Channel/group **bot se nahi banta**. `SESSION_STRING` wale **dusre account** se banta hai,
@@ -40,7 +42,6 @@ Public channel + group banane, connect karne aur sab par broadcast/pin karne wal
 |---|---|
 | `API_ID` / `API_HASH` | my.telegram.org se |
 | `BOT_TOKEN` | BotFather se naye bot ka token |
-| `SESSION_STRING` | Dusre account ka session (apne phone par khud banao, kisi ko mat do) |
 | `OWNER_ID` | Tumhari main ID ka numeric ID |
 | `PORT` | Health server port (default 8000) |
 | `DRIVE_FOLDER_ID` / `YOUTUBE_STREAM_KEY` | YouTube live ke liye Drive folder ID aur stream key |
@@ -54,7 +55,7 @@ pip install -r requirements.txt
 python main.py
 ```
 
-Log me `VERSION: public-v8` dikhe to bot chal gaya.
+Log me `VERSION: public-v9` dikhe to bot chal gaya.
 
 ## Commands
 
