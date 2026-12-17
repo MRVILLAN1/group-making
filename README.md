@@ -1,1 +1,61 @@
-# group-making
+# VILLAN PUBLIC BOT (public-v1)
+
+Public channel + group banane, connect karne aur sab par broadcast/pin karne wala bot.
+
+## Kya-kya karta hai
+
+1. **Koi bhi public user** `/create` ya Create button dabaye to bot auto name/username se
+   ek **public channel** aur ek **public group** banata hai.
+   Username owner ke diye **1 base username** se milta-julta banta hai
+   (jaise base `villanupdates` ho to `villanupdates4821`, `villanupdates7392group`),
+   khali wala check karke.
+2. User dono me **full admin** hota hai — sab kar sakta hai.
+3. **Koi bhi apna channel/group add** kar sakta hai: pehle bot ko admin banao,
+   phir bot me Add button dabakar `@username` bhejo.
+4. **Owner apni main ID se** Broadcast button dabakar jo message bheje
+   (text/photo/video/PDF, bahot sare ek-ek karke), wo sare connected
+   group + channel dono par jata hai.
+5. **Pin button**: owner jo **single text** bheje, wahi sab jagah jaakar pin ho jata hai.
+   Video/PDF ke sath wala text pin nahi hota.
+6. **Daily broadcast**: owner button se ek message set kare, wahi roz
+   **subah 9, dopahar 2, raat 7 (IST)** sare channels me automatic jata hai.
+
+## Zaroori baat (sach)
+
+- Channel/group **bot se nahi banta**. `SESSION_STRING` wale **dusre account** se banta hai,
+  wahi creator/owner rehta hai. User ko full admin milta hai, ownership transfer nahi hota.
+- **Main account ka session kabhi mat lagana.** Hamesha dusra account.
+- Ek user 24 ghante me 1 baar create kar sakta hai (`CREATE_COOLDOWN_HOURS` se badlo),
+  warna creator account par Telegram limit/ban ka risk hai. Owner par limit nahi hai.
+- Daily broadcast sirf **channels** me jata hai. Broadcast/Pin group + channel dono par.
+
+## Setup
+
+`.env.example` dekho, ye env bharo:
+
+| Env | Matlab |
+|---|---|
+| `API_ID` / `API_HASH` | my.telegram.org se |
+| `BOT_TOKEN` | BotFather se naye bot ka token |
+| `SESSION_STRING` | Dusre account ka session (apne phone par khud banao, kisi ko mat do) |
+| `OWNER_ID` | Tumhari main ID ka numeric ID |
+| `BASE_USERNAME` | Tumhara 1 username, usi se milte-julte banenge (bot ke Owner Panel se bhi set hota hai) |
+| `PORT` | Health server port (default 8000) |
+
+Run:
+
+```bash
+pip install -r requirements.txt
+python main.py
+```
+
+Log me `VERSION: public-v1` dikhe to bot chal gaya.
+
+## Commands
+
+- `/start` — button menu
+- `/create` — public channel + group banao
+- `/add` — apna channel/group connect karo
+- `/mychats` — mere connected chats
+- Owner: `/panel`, `/broadcast`, `/pin`, `/daily`, `/setbase`
+- `/cancel` — mode band karo

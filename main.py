@@ -1,0 +1,838 @@
+# VILLAN PUBLIC BOT v1
+# Public user command de -> bot auto name/username se public channel + group banaye.
+# Koi bhi apna channel/group add kar sake. Owner main ID se sab connected
+# group/channel par message, pin button se single text pin, aur daily
+# 9 / 2 / raat 7 baje sare channels me automatic broadcast.
+#
+# IMPORTANT: Channel/group BOT se nahi banta. SESSION_STRING wale dusre
+# account (userbot) se banta hai, wahi creator/owner rahega. Command dene
+# wale user ko full admin milega (sab kar sakega), ownership transfer nahi.
+# Main account ka session kabhi mat lagana, hamesha dusra account.
+
+import os
+import re
+import json
+import time
+import random
+import sqlite3
+import logging
+import asyncio
+from datetime import datetime, timezone, timedelta
+
+from pyrogram import Client, filters, idle, raw
+from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton, BotCommand
+from pyrogram.errors import FloodWait
+
+import pyrogram.utils as _pyro_utils
+_pyro_utils.MIN_CHANNEL_ID = -100999999999999
+
+_loop = asyncio.new_event_loop()
+asyncio.set_event_loop(_loop)
+
+logging.basicConfig(level=logging.INFO,
+                    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
+logger = logging.getLogger("VILLAN_PUBLIC_BOT")
+logging.getLogger("pyrogram.session.session").setLevel(logging.ERROR)
+logging.getLogger("pyrogram.connection.connection").setLevel(logging.WARNING)
+
+VERSION = "public-v1"
+API_ID = int(os.environ.get("API_ID", "0") or 0)
+API_HASH = os.environ.get("API_HASH", "")
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
+SESSION_STRING = os.environ.get("SESSION_STRING", "")
+OWNER_ID = int(os.environ.get("OWNER_ID", "0") or 0)
+BASE_USERNAME_ENV = os.environ.get("BASE_USERNAME", "").strip().lstrip("@").lower()
+PORT = int(os.environ.get("PORT", "8000") or 8000)
+COOLDOWN_HOURS = float(os.environ.get("CREATE_COOLDOWN_HOURS", "24") or 24)
+DB_FILE = os.environ.get("DB_FILE", "data.db")
+IST = timezone(timedelta(hours=5, minutes=30))
+DAILY_SLOTS = [(9, 0), (14, 0), (19, 0)]  # subah 9, dopahar 2, raat 7 IST
+
+bot = Client("villan_public_bot", api_id=API_ID, api_hash=API_HASH,
+             bot_token=BOT_TOKEN, in_memory=True)
+userbot = Client("villan_creator", api_id=API_ID, api_hash=API_HASH,
+                 session_string=SESSION_STRING, in_memory=True)
+
+STATES = {}          # uid -> mode: broadcast/pin/daily_set/add/set_base
+CREATE_LOCK = asyncio.Lock()
+BOT_ID = None
+BOT_USERNAME = None
+CREATOR_ID = None
+
+# ---------------- DB ----------------
+_db_lock = asyncio.Lock()
+
+
+def _db():
+    conn = sqlite3.connect(DB_FILE)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def db_init():
+    conn = _db()
+    conn.executescript("""
+    CREATE TABLE IF NOT EXISTS chats(
+        chat_id INTEGER PRIMARY KEY, title TEXT, username TEXT,
+        chat_type TEXT, source TEXT, added_by INTEGER,
+        active INTEGER DEFAULT 1, created_at INTEGER);
+    CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT);
+    CREATE TABLE IF NOT EXISTS creates(user_id INTEGER, ts INTEGER);
+    CREATE TABLE IF NOT EXISTS daily_log(slot TEXT PRIMARY KEY, ts INTEGER);
+    """)
+    conn.commit()
+    conn.close()
+
+
+def setting_get(k, default=""):
+    conn = _db()
+    row = conn.execute("SELECT v FROM settings WHERE k=?", (k,)).fetchone()
+    conn.close()
+    return row["v"] if row else default
+
+
+def setting_set(k, v):
+    conn = _db()
+    conn.execute("INSERT INTO settings(k,v) VALUES(?,?) "
+                 "ON CONFLICT(k) DO UPDATE SET v=excluded.v", (k, v))
+    conn.commit()
+    conn.close()
+
+
+def base_username():
+    return (setting_get("base_username") or BASE_USERNAME_ENV).strip().lstrip("@").lower()
+
+
+def chat_save(chat_id, title, username, chat_type, source, added_by):
+    conn = _db()
+    conn.execute(
+        "INSERT INTO chats(chat_id,title,username,chat_type,source,added_by,active,created_at) "
+        "VALUES(?,?,?,?,?,?,1,?) ON CONFLICT(chat_id) DO UPDATE SET "
+        "title=excluded.title, username=excluded.username, chat_type=excluded.chat_type, "
+        "source=excluded.source, added_by=excluded.added_by, active=1",
+        (int(chat_id), title or "", username or "", chat_type, source,
+         int(added_by), int(time.time())))
+    conn.commit()
+    conn.close()
+
+
+def chats_all(chat_type=None):
+    conn = _db()
+    if chat_type:
+        rows = conn.execute("SELECT * FROM chats WHERE active=1 AND chat_type=? "
+                            "ORDER BY created_at", (chat_type,)).fetchall()
+    else:
+        rows = conn.execute("SELECT * FROM chats WHERE active=1 ORDER BY created_at").fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+
+def chats_by_user(uid):
+    conn = _db()
+    rows = conn.execute("SELECT * FROM chats WHERE active=1 AND added_by=? "
+                        "ORDER BY created_at", (int(uid),)).fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+
+def chat_deactivate(chat_id):
+    conn = _db()
+    conn.execute("UPDATE chats SET active=0 WHERE chat_id=?", (int(chat_id),))
+    conn.commit()
+    conn.close()
+
+
+def last_create_ts(uid):
+    conn = _db()
+    row = conn.execute("SELECT MAX(ts) AS t FROM creates WHERE user_id=?",
+                       (int(uid),)).fetchone()
+    conn.close()
+    return row["t"] or 0
+
+
+def record_create(uid):
+    conn = _db()
+    conn.execute("INSERT INTO creates(user_id,ts) VALUES(?,?)", (int(uid), int(time.time())))
+    conn.commit()
+    conn.close()
+
+
+# ---------------- helpers ----------------
+def is_owner(uid):
+    return OWNER_ID and int(uid) == OWNER_ID
+
+
+def valid_username(name):
+    return bool(re.fullmatch(r"[a-z][a-z0-9_]{4,31}", name or ""))
+
+
+def title_from_base(base, number, kind):
+    pretty = re.sub(r"[_\d]+", " ", base).strip().title() or "Villan"
+    return f"{pretty} {number}"[:128]
+
+
+def username_candidates(base, kind):
+    """Owner ke diye 1 username se milte-julte username, ek-ek karke.
+    Jo pehla khali milega wahi lagega (caller check karta hai)."""
+    base = re.sub(r"[^a-z0-9_]", "", base.lower())[:24]
+    seen = set()
+    for _ in range(60):
+        n = random.randint(100, 99999)
+        if kind == "group":
+            options = [f"{base}{n}group", f"{base}group{n}",
+                       f"{base}_{n}_group", f"{base}{n}grp"]
+        else:
+            options = [f"{base}{n}", f"{base}_{n}",
+                       f"{base}{n}official", f"the{base}{n}"]
+        for cand in options:
+            cand = cand[:32]
+            if valid_username(cand) and cand not in seen:
+                seen.add(cand)
+                yield cand
+
+
+async def flood_retry(coro_fn):
+    try:
+        return await coro_fn()
+    except FloodWait as e:
+        await asyncio.sleep(min(int(e.value) + 1, 300))
+        return await coro_fn()
+
+
+def full_privileges():
+    from pyrogram.types import ChatPrivileges
+    return ChatPrivileges(
+        can_manage_chat=True, can_delete_messages=True,
+        can_manage_video_chats=True, can_restrict_members=True,
+        can_promote_members=True, can_change_info=True,
+        can_invite_users=True, can_post_messages=True,
+        can_edit_messages=True, can_pin_messages=True,
+        can_manage_topics=True)
+
+
+def bot_privileges():
+    from pyrogram.types import ChatPrivileges
+    return ChatPrivileges(
+        can_manage_chat=True, can_delete_messages=True,
+        can_post_messages=True, can_edit_messages=True,
+        can_pin_messages=True, can_invite_users=True,
+        can_change_info=False, can_restrict_members=False,
+        can_promote_members=False)
+
+
+async def make_admin(chat_id, user_id, privileges):
+    """Add + promote. Returns '' success, warna warn string."""
+    if not user_id or int(user_id) == (CREATOR_ID or 0):
+        return ""
+    try:
+        await userbot.promote_chat_member(chat_id, int(user_id), privileges=privileges)
+        return ""
+    except Exception:
+        pass
+    try:
+        await userbot.add_chat_members(chat_id, int(user_id))
+    except Exception:
+        try:
+            peer = await userbot.resolve_peer(int(user_id))
+            chan = await userbot.resolve_peer(chat_id)
+            await userbot.invoke(raw.functions.channels.InviteToChannel(
+                channel=chan, users=[peer]))
+        except Exception:
+            pass
+    try:
+        await userbot.promote_chat_member(chat_id, int(user_id), privileges=privileges)
+        return ""
+    except Exception as e:
+        return str(e)
+
+
+async def create_public_chat(kind, base, number):
+    """Public channel ya group banao, milta-julta khali username lagao.
+    Returns (chat_id, username) ya (None, error)."""
+    title = title_from_base(base, number, kind)
+    try:
+        upd = await flood_retry(lambda: userbot.invoke(
+            raw.functions.channels.CreateChannel(
+                title=title, about="",
+                broadcast=(kind == "channel"),
+                megagroup=(kind == "group"), forum=False)))
+    except Exception as e:
+        return None, f"create fail: {e}"
+    cid = None
+    for ch in getattr(upd, "chats", []) or []:
+        if getattr(ch, "id", None):
+            cid = int(f"-100{ch.id}")
+            break
+    if not cid:
+        return None, "chat id nahi mili"
+    last_err = ""
+    for cand in username_candidates(base, kind):
+        try:
+            peer = await userbot.resolve_peer(cid)
+            await userbot.invoke(raw.functions.channels.UpdateUsername(
+                channel=peer, username=cand))
+            return cid, cand
+        except FloodWait as e:
+            last_err = f"FloodWait {e.value}s"
+            break
+        except Exception as e:
+            last_err = str(e)  # username taken/invalid -> agla try karo
+            continue
+    # Username nahi laga = public nahi hua, orphan private mat chhodo
+    try:
+        peer = await userbot.resolve_peer(cid)
+        await userbot.invoke(raw.functions.channels.DeleteChannel(channel=peer))
+    except Exception:
+        pass
+    return None, f"username nahi mila: {last_err}"
+
+
+def start_keyboard(uid):
+    rows = [
+        [InlineKeyboardButton("🚀 Create Channel + Group", callback_data="create")],
+        [InlineKeyboardButton("➕ Add My Channel/Group", callback_data="add"),
+         InlineKeyboardButton("📋 My Chats", callback_data="mychats")],
+    ]
+    if is_owner(uid):
+        rows.append([InlineKeyboardButton("📢 Broadcast", callback_data="broadcast"),
+                     InlineKeyboardButton("📌 Pin", callback_data="pin")])
+        rows.append([InlineKeyboardButton("📅 Daily Broadcast Set", callback_data="daily_set"),
+                     InlineKeyboardButton("👑 Owner Panel", callback_data="panel")])
+    rows.append([InlineKeyboardButton("❓ Help", callback_data="help")])
+    return InlineKeyboardMarkup(rows)
+
+
+HELP_TEXT = (
+    "❓ **Help**\n\n"
+    "🚀 **Create Channel + Group** — bot auto name/username se ek public "
+    "channel aur ek public group banayega, tum full admin hoge.\n"
+    "➕ **Add My Channel/Group** — pehle bot ko apne channel/group me "
+    "admin banao, phir uska @username bhejo, wo bot se connect ho jayega.\n"
+    "📋 **My Chats** — tumhare banaye/add kiye channel-group ki list."
+)
+
+
+# ---------------- create flow ----------------
+async def do_create(client, message, uid):
+    base = base_username()
+    if not base or not valid_username(base):
+        if is_owner(uid):
+            await message.reply("⚠️ Pehle 1 base username set karo — Owner Panel → "
+                                "Set Base Username. Usi se milte-julte username banenge.")
+        else:
+            await message.reply("⚠️ Owner ne abhi base username set nahi kiya hai. "
+                                "Thodi der baad try karo.")
+        return
+    if not is_owner(uid) and COOLDOWN_HOURS > 0:
+        wait = COOLDOWN_HOURS * 3600 - (time.time() - last_create_ts(uid))
+        if wait > 0:
+            hrs = int(wait // 3600)
+            mins = int((wait % 3600) // 60)
+            await message.reply(f"⏳ Tumne abhi channel+group banaya tha. "
+                                f"Agla **{hrs} ghante {mins} minute** baad banega.")
+            return
+    if CREATE_LOCK.locked():
+        await message.reply("⏳ Ek create pehle se chal raha hai, line me lag gaye ho. "
+                            "Thoda wait karo, tumhara bhi banega.")
+    async with CREATE_LOCK:
+        status = await message.reply("🚀 **Channel + Group ban raha hai...**\n"
+                                     "Auto name/username lag raha hai, wait karo.")
+        number = random.randint(1000, 9999)
+        results = {}
+        warns = []
+        for kind, label in (("channel", "📢 Channel"), ("group", "👥 Group")):
+            cid, res = await create_public_chat(kind, base, number)
+            if not cid:
+                results[kind] = None
+                warns.append(f"{label} fail: {res}")
+                continue
+            title = title_from_base(base, number, kind)
+            # Bot admin (broadcast/pin ke liye), user full admin (sab kar sake),
+            # owner main ID bhi full admin (direct message kar sake)
+            w = await make_admin(cid, BOT_ID, bot_privileges())
+            if w:
+                warns.append(f"{label} me bot admin fail: {w}")
+            w = await make_admin(cid, uid, full_privileges())
+            if w:
+                warns.append(f"{label} me tumhe admin karna fail: {w} "
+                             f"(privacy setting check karo, phir owner ko bolo)")
+            if OWNER_ID and OWNER_ID != uid:
+                await make_admin(cid, OWNER_ID, full_privileges())
+            chat_save(cid, title, res, kind, "created", uid)
+            results[kind] = (cid, res, title)
+            await asyncio.sleep(3)
+        if results.get("channel") or results.get("group"):
+            record_create(uid)
+        text = "✅ **Ban gaya!**\n"
+        for kind, label in (("channel", "📢 Channel"), ("group", "👥 Group")):
+            r = results.get(kind)
+            if r:
+                text += f"\n{label}: **{r[2]}**\n🔗 https://t.me/{r[1]}"
+        text += ("\n\n👑 Tum dono me **full admin** ho — sab kar sakte ho. "
+                 "Dono bot se connected hain.")
+        if warns:
+            text += "\n\n⚠️ " + "\n⚠️ ".join(warns)
+        try:
+            await status.edit(text)
+        except Exception:
+            await message.reply(text)
+
+
+# ---------------- add existing channel/group ----------------
+def parse_chat_ref(message):
+    if message.forward_from_chat and message.forward_from_chat.id:
+        return message.forward_from_chat.id
+    text = (message.text or "").strip()
+    m = re.search(r"(?:t\.me/|@)([A-Za-z][A-Za-z0-9_]{4,31})", text)
+    if m:
+        return m.group(1)
+    m = re.search(r"t\.me/c/(\d+)", text)
+    if m:
+        return int(f"-100{m.group(1)}")
+    if re.fullmatch(r"-100\d+", text):
+        return int(text)
+    return None
+
+
+async def do_add(client, message, uid):
+    ref = parse_chat_ref(message)
+    if ref is None:
+        await message.reply("❌ Samajh nahi aaya. Apne channel/group ka "
+                            "**@username** bhejo, jaise `@mychannel`")
+        return
+    try:
+        chat = await bot.get_chat(ref)
+    except Exception as e:
+        await message.reply(f"❌ Chat nahi mila: {e}\nPehle bot ko us channel/group "
+                            f"me **admin** banao, phir @username bhejo.")
+        return
+    ctype = str(getattr(chat.type, "value", chat.type)).lower()
+    kind = "channel" if "channel" in ctype else "group"
+    if ctype not in ("channel", "supergroup", "group"):
+        await message.reply("❌ Ye channel/group nahi hai.")
+        return
+    # Bot admin hai ya nahi
+    try:
+        me_member = await bot.get_chat_member(chat.id, BOT_ID)
+        if str(getattr(me_member.status, "value", me_member.status)).lower() \
+                not in ("administrator", "creator", "owner"):
+            raise RuntimeError("bot admin nahi hai")
+    except Exception:
+        await message.reply("❌ Bot us chat me admin nahi hai. Pehle bot ko "
+                            "**admin** banao (Post Messages + Pin Messages ON), "
+                            "phir dobara @username bhejo.")
+        return
+    # Bhejne wala khud admin/owner hai ya nahi (owner exempt)
+    if not is_owner(uid):
+        try:
+            member = await bot.get_chat_member(chat.id, uid)
+            if str(getattr(member.status, "value", member.status)).lower() \
+                    not in ("administrator", "creator", "owner"):
+                await message.reply("❌ Tum us chat ke admin/owner nahi ho, "
+                                    "isliye add nahi kar sakte.")
+                return
+        except Exception:
+            await message.reply("❌ Tum us chat ke admin/owner nahi ho, "
+                                "isliye add nahi kar sakte.")
+            return
+    chat_save(chat.id, chat.title or "", chat.username or "", kind, "added", uid)
+    link = f"https://t.me/{chat.username}" if chat.username else str(chat.id)
+    await message.reply(f"✅ **Connect ho gaya!**\n{chat.title}\n🔗 {link}\n\n"
+                        f"Ab ye bot se connected hai.")
+
+
+# ---------------- send to all connected ----------------
+async def send_copy_to_all(source_msg, chat_type=None):
+    """Owner ka message sab connected chats me copy karo.
+    Returns (ok, fail, fail_list)."""
+    ok, fail, fails = 0, 0, []
+    for c in chats_all(chat_type):
+        sent = None
+        for client in (bot, userbot):
+            try:
+                sent = await flood_retry(lambda cl=client: cl.copy_message(
+                    c["chat_id"], source_msg.chat.id, source_msg.id))
+                break
+            except Exception:
+                sent = None
+        if sent:
+            ok += 1
+        else:
+            fail += 1
+            fails.append(c["username"] or str(c["chat_id"]))
+        await asyncio.sleep(0.7)
+    return ok, fail, fails
+
+
+async def send_text_pin_all(text):
+    ok, fail, fails = 0, 0, []
+    for c in chats_all():
+        done = False
+        for client in (bot, userbot):
+            try:
+                msg = await flood_retry(lambda cl=client: cl.send_message(c["chat_id"], text))
+                await flood_retry(lambda cl=client, m=msg: cl.pin_chat_message(
+                    c["chat_id"], m.id, disable_notification=True))
+                done = True
+                break
+            except Exception:
+                continue
+        if done:
+            ok += 1
+        else:
+            fail += 1
+            fails.append(c["username"] or str(c["chat_id"]))
+        await asyncio.sleep(0.7)
+    return ok, fail, fails
+
+
+# ---------------- daily broadcast ----------------
+def daily_payload_from_message(message):
+    if message.text and not message.media:
+        return {"kind": "text", "text": message.text}
+    for kind in ("photo", "video", "document", "animation", "audio", "voice"):
+        media = getattr(message, kind, None)
+        if media:
+            return {"kind": kind, "file_id": media.file_id,
+                    "caption": message.caption or ""}
+    return None
+
+
+async def send_daily_payload(payload):
+    ok, fail = 0, 0
+    for c in chats_all("channel"):  # daily sirf channels me (owner ka bola)
+        try:
+            if payload["kind"] == "text":
+                await flood_retry(lambda: bot.send_message(c["chat_id"], payload["text"]))
+            else:
+                fn = getattr(bot, f"send_{payload['kind']}")
+                await flood_retry(lambda: fn(c["chat_id"], payload["file_id"],
+                                             caption=payload.get("caption") or None))
+            ok += 1
+        except Exception as e:
+            fail += 1
+            logger.warning("daily fail %s: %s", c["chat_id"], e)
+        await asyncio.sleep(0.7)
+    return ok, fail
+
+
+async def daily_scheduler():
+    while True:
+        try:
+            now = datetime.now(IST)
+            for hh, mm in DAILY_SLOTS:
+                if now.hour == hh and now.minute == mm:
+                    slot = f"{now.date().isoformat()} {hh:02d}:{mm:02d}"
+                    conn = _db()
+                    row = conn.execute("SELECT slot FROM daily_log WHERE slot=?",
+                                       (slot,)).fetchone()
+                    if not row:
+                        conn.execute("INSERT INTO daily_log(slot,ts) VALUES(?,?)",
+                                     (slot, int(time.time())))
+                        conn.commit()
+                        conn.close()
+                        raw_payload = setting_get("daily_message")
+                        if raw_payload:
+                            ok, fail = await send_daily_payload(json.loads(raw_payload))
+                            logger.info("DAILY %s ok=%s fail=%s", slot, ok, fail)
+                            if OWNER_ID:
+                                try:
+                                    await bot.send_message(
+                                        OWNER_ID, f"📅 Daily broadcast {slot} IST\n"
+                                                  f"✅ {ok} channels • ❌ {fail} fail")
+                                except Exception:
+                                    pass
+                    else:
+                        conn.close()
+        except Exception as e:
+            logger.warning("daily scheduler error: %s", e)
+        await asyncio.sleep(30)
+
+
+# ---------------- handlers ----------------
+@bot.on_message(filters.command("start") & filters.private)
+async def start_handler(client, message):
+    STATES.pop(message.from_user.id, None)
+    await message.reply(
+        "👋 **VILLAN PUBLIC BOT**\n\n"
+        "🚀 Ek command me apna public channel + group banao\n"
+        "➕ Ya apna channel/group bot se connect karo",
+        reply_markup=start_keyboard(message.from_user.id))
+
+
+@bot.on_message(filters.command("help") & filters.private)
+async def help_handler(client, message):
+    await message.reply(HELP_TEXT, reply_markup=start_keyboard(message.from_user.id))
+
+
+@bot.on_message(filters.command("cancel") & filters.private)
+async def cancel_handler(client, message):
+    STATES.pop(message.from_user.id, None)
+    await message.reply("❌ Cancel ho gaya.",
+                        reply_markup=start_keyboard(message.from_user.id))
+
+
+@bot.on_message(filters.command("create") & filters.private)
+async def create_cmd(client, message):
+    await do_create(client, message, message.from_user.id)
+
+
+@bot.on_message(filters.command(["add", "addchannel"]) & filters.private)
+async def add_cmd(client, message):
+    STATES[message.from_user.id] = "add"
+    await message.reply("➕ Pehle bot ko apne channel/group me **admin** banao "
+                        "(Post + Pin ON), phir uska **@username** bhejo.")
+
+
+@bot.on_message(filters.command(["mychats", "mychannels"]) & filters.private)
+async def mychats_cmd(client, message):
+    await show_mychats(message, message.from_user.id)
+
+
+async def show_mychats(message, uid):
+    rows = chats_by_user(uid)
+    if not rows:
+        await message.reply("📋 Abhi tumhara koi channel/group connected nahi hai.")
+        return
+    text = "📋 **Tumhare connected chats:**\n"
+    for c in rows:
+        icon = "📢" if c["chat_type"] == "channel" else "👥"
+        link = f"https://t.me/{c['username']}" if c["username"] else str(c["chat_id"])
+        text += f"\n{icon} {c['title']} — {link}"
+    await message.reply(text)
+
+
+async def owner_panel(message):
+    all_chats = chats_all()
+    n_ch = sum(1 for c in all_chats if c["chat_type"] == "channel")
+    n_gr = sum(1 for c in all_chats if c["chat_type"] == "group")
+    daily = setting_get("daily_message")
+    text = (f"👑 **Owner Panel**\n\n"
+            f"📢 Connected channels: `{n_ch}`\n"
+            f"👥 Connected groups: `{n_gr}`\n"
+            f"🔤 Base username: `@{base_username() or 'set nahi hai'}`\n"
+            f"📅 Daily broadcast: `{'set hai (9, 2, raat 7)' if daily else 'set nahi hai'}`")
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("📢 Broadcast", callback_data="broadcast"),
+         InlineKeyboardButton("📌 Pin", callback_data="pin")],
+        [InlineKeyboardButton("📅 Daily Set", callback_data="daily_set"),
+         InlineKeyboardButton("📅 Daily Off", callback_data="daily_off")],
+        [InlineKeyboardButton("🔤 Set Base Username", callback_data="set_base"),
+         InlineKeyboardButton("📋 Sab Connected", callback_data="list_all")],
+    ])
+    await message.reply(text, reply_markup=kb)
+
+
+@bot.on_message(filters.command(["panel", "broadcast", "pin", "daily", "setbase"])
+                & filters.private)
+async def owner_cmds(client, message):
+    uid = message.from_user.id
+    if not is_owner(uid):
+        await message.reply("❌ Ye sirf owner ke liye hai.")
+        return
+    cmd = message.command[0].lower()
+    if cmd == "panel":
+        await owner_panel(message)
+    elif cmd == "broadcast":
+        await ask_broadcast(message, uid)
+    elif cmd == "pin":
+        await ask_pin(message, uid)
+    elif cmd == "daily":
+        await ask_daily(message, uid)
+    elif cmd == "setbase":
+        await ask_set_base(message, uid)
+
+
+async def ask_broadcast(message, uid):
+    STATES[uid] = "broadcast"
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton("❌ Done / Band karo",
+                                                      callback_data="done_mode")]])
+    await message.reply("📢 **Broadcast mode ON**\nJo message bhejoge (text / photo / "
+                        "video / PDF), wahi sare connected group + channel me jayega.\n"
+                        "Bahot sare bhej sakte ho, ek-ek karke. Khatam ho to Done dabao.",
+                        reply_markup=kb)
+
+
+async def ask_pin(message, uid):
+    STATES[uid] = "pin"
+    await message.reply("📌 **Pin mode**\nAb jo **single text** bhejoge, wahi sare "
+                        "connected group + channel me jaakar **pin** ho jayega.\n"
+                        "Video/PDF ke sath wala text pin nahi hoga, sirf single text.")
+
+
+async def ask_daily(message, uid):
+    STATES[uid] = "daily_set"
+    await message.reply("📅 **Daily broadcast set karo**\nJo message bhejoge, wahi "
+                        "roz subah 9, dopahar 2 aur raat 7 baje sare channels me "
+                        "automatic jayega.")
+
+
+async def ask_set_base(message, uid):
+    STATES[uid] = "set_base"
+    await message.reply("🔤 Apna **1 username** bhejo, jaise `villanupdates`\n"
+                        "Bot usi se milte-julte username banayega "
+                        "(jaise villanupdates4821).")
+
+
+@bot.on_callback_query()
+async def callbacks(client, query):
+    uid = query.from_user.id
+    data = query.data
+    await query.answer()
+    msg = query.message
+    if data == "create":
+        await do_create(client, msg, uid)
+    elif data == "add":
+        STATES[uid] = "add"
+        await msg.reply("➕ Pehle bot ko apne channel/group me **admin** banao "
+                        "(Post + Pin ON), phir uska **@username** bhejo.")
+    elif data == "mychats":
+        await show_mychats(msg, uid)
+    elif data == "help":
+        await msg.reply(HELP_TEXT)
+    elif data == "done_mode":
+        STATES.pop(uid, None)
+        await msg.reply("✅ Mode band ho gaya.", reply_markup=start_keyboard(uid))
+    elif data in ("broadcast", "pin", "daily_set", "daily_off", "panel",
+                  "set_base", "list_all"):
+        if not is_owner(uid):
+            await msg.reply("❌ Ye sirf owner ke liye hai.")
+            return
+        if data == "broadcast":
+            await ask_broadcast(msg, uid)
+        elif data == "pin":
+            await ask_pin(msg, uid)
+        elif data == "daily_set":
+            await ask_daily(msg, uid)
+        elif data == "daily_off":
+            setting_set("daily_message", "")
+            await msg.reply("📅 Daily broadcast band ho gaya.")
+        elif data == "panel":
+            await owner_panel(msg)
+        elif data == "set_base":
+            await ask_set_base(msg, uid)
+        elif data == "list_all":
+            rows = chats_all()
+            if not rows:
+                await msg.reply("📋 Abhi koi chat connected nahi hai.")
+            else:
+                text = f"📋 **Sab connected ({len(rows)}):**\n"
+                for c in rows[:50]:
+                    icon = "📢" if c["chat_type"] == "channel" else "👥"
+                    link = f"@{c['username']}" if c["username"] else str(c["chat_id"])
+                    text += f"\n{icon} {c['title']} — {link} ({c['source']})"
+                await msg.reply(text)
+
+
+@bot.on_message(filters.private & ~filters.command(
+    ["start", "help", "cancel", "create", "add", "addchannel", "mychats",
+     "mychannels", "panel", "broadcast", "pin", "daily", "setbase"]))
+async def state_handler(client, message):
+    uid = message.from_user.id
+    mode = STATES.get(uid)
+    if not mode:
+        await message.reply("👇 Neeche button se kaam chuno.",
+                            reply_markup=start_keyboard(uid))
+        return
+    if mode == "add":
+        STATES.pop(uid, None)
+        await do_add(client, message, uid)
+    elif mode == "set_base" and is_owner(uid):
+        name = (message.text or "").strip().lstrip("@").lower()
+        if not valid_username(name):
+            await message.reply("❌ Username galat hai. 5-32 character, pehla "
+                                "letter, sirf a-z / 0-9 / _ rakho. Dobara bhejo.")
+            return
+        STATES.pop(uid, None)
+        setting_set("base_username", name)
+        await message.reply(f"✅ Base username set: **@{name}**\n"
+                            f"Ab milte-julte username aise banenge: "
+                            f"@{name}4821, @{name}7392group")
+    elif mode == "pin" and is_owner(uid):
+        if not message.text or message.media:
+            await message.reply("❌ Sirf **single text** bhejo. Video/PDF ke sath "
+                                "wala text pin nahi hoga.")
+            return
+        STATES.pop(uid, None)
+        status = await message.reply("📌 Pin ho raha hai sab jagah...")
+        ok, fail, fails = await send_text_pin_all(message.text)
+        text = f"📌 **Pin ho gaya!**\n✅ {ok} jagah pin • ❌ {fail} fail"
+        if fails:
+            text += "\nFail: " + ", ".join(fails[:10])
+        await status.edit(text)
+    elif mode == "daily_set" and is_owner(uid):
+        payload = daily_payload_from_message(message)
+        if not payload:
+            await message.reply("❌ Ye message type daily me nahi chalega. "
+                                "Text / photo / video / PDF bhejo.")
+            return
+        STATES.pop(uid, None)
+        setting_set("daily_message", json.dumps(payload))
+        await message.reply("✅ **Daily broadcast set ho gaya!**\n"
+                            "Roz subah 9, dopahar 2 aur raat 7 baje sare "
+                            "channels me yahi message automatic jayega.")
+    elif mode == "broadcast" and is_owner(uid):
+        status = await message.reply("📢 Bhej raha hoon sab jagah...")
+        ok, fail, fails = await send_copy_to_all(message)
+        text = (f"📢 **Broadcast ho gaya!**\n✅ {ok} jagah gaya • ❌ {fail} fail\n"
+                f"Agla message bhejo, ya Done dabao.")
+        if fails:
+            text += "\nFail: " + ", ".join(fails[:10])
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton("❌ Done / Band karo",
+                                                          callback_data="done_mode")]])
+        await status.edit(text, reply_markup=kb)
+
+
+# ---------------- health server + main ----------------
+async def health_server():
+    try:
+        from aiohttp import web
+
+        async def root(request):
+            return web.Response(text=f"VILLAN PUBLIC BOT {VERSION} OK")
+
+        app = web.Application()
+        app.router.add_get("/", root)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        await web.TCPSite(runner, "0.0.0.0", PORT).start()
+        logger.info("Health server port %s", PORT)
+    except Exception as e:
+        logger.warning("health server fail: %s", e)
+
+
+async def main():
+    global BOT_ID, BOT_USERNAME, CREATOR_ID
+    if not (API_ID and API_HASH and BOT_TOKEN and SESSION_STRING and OWNER_ID):
+        raise SystemExit("Env missing: API_ID, API_HASH, BOT_TOKEN, "
+                         "SESSION_STRING, OWNER_ID sab chahiye (.env.example dekho)")
+    db_init()
+    await userbot.start()
+    me = await userbot.get_me()
+    CREATOR_ID = me.id
+    logger.info("Creator account: %s", me.first_name)
+    await bot.start()
+    bme = await bot.get_me()
+    BOT_ID, BOT_USERNAME = bme.id, bme.username
+    try:
+        await bot.set_bot_commands([
+            BotCommand("start", "Bot shuru karo"),
+            BotCommand("create", "Public channel + group banao"),
+            BotCommand("add", "Apna channel/group connect karo"),
+            BotCommand("mychats", "Mere connected chats"),
+            BotCommand("help", "Help"),
+            BotCommand("cancel", "Cancel"),
+        ])
+    except Exception:
+        pass
+    await health_server()
+    asyncio.create_task(daily_scheduler())
+    print(f"👉 VERSION: {VERSION} | Bot: @{BOT_USERNAME} | "
+          f"Base: @{base_username() or 'set nahi'}", flush=True)
+    await idle()
+    await bot.stop()
+    await userbot.stop()
+
+
+if __name__ == "__main__":
+    _loop.run_until_complete(main())
