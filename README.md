@@ -1,4 +1,4 @@
-# VILLAN PUBLIC BOT (public-v6)
+# VILLAN PUBLIC BOT (public-v7)
 
 Public channel + group banane, connect karne aur sab par broadcast/pin karne wala bot.
 
@@ -42,7 +42,6 @@ Public channel + group banane, connect karne aur sab par broadcast/pin karne wal
 | `BOT_TOKEN` | BotFather se naye bot ka token |
 | `SESSION_STRING` | Dusre account ka session (apne phone par khud banao, kisi ko mat do) |
 | `OWNER_ID` | Tumhari main ID ka numeric ID |
-| `BASE_USERNAME` | Tumhara 1 username, usi se milte-julte banenge (bot ke Owner Panel se bhi set hota hai) |
 | `PORT` | Health server port (default 8000) |
 | `DRIVE_FOLDER_ID` / `YOUTUBE_STREAM_KEY` | YouTube live ke liye Drive folder ID aur stream key |
 | `UPDATES_CHANNEL_ID` | Updates channel ID jahan copyright update jayega (bot ko wahan admin banao) |
@@ -55,7 +54,7 @@ pip install -r requirements.txt
 python main.py
 ```
 
-Log me `VERSION: public-v6` dikhe to bot chal gaya.
+Log me `VERSION: public-v7` dikhe to bot chal gaya.
 
 ## Commands
 
