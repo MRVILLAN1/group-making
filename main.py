@@ -1,4 +1,4 @@
-# VILLAN PUBLIC BOT v1
+# VILLAN PUBLIC BOT v2 (sab bugs fix)
 # Public user command de -> bot auto name/username se public channel + group banaye.
 # Koi bhi apna channel/group add kar sake. Owner main ID se sab connected
 # group/channel par message, pin button se single text pin, aur daily
@@ -35,7 +35,7 @@ logger = logging.getLogger("VILLAN_PUBLIC_BOT")
 logging.getLogger("pyrogram.session.session").setLevel(logging.ERROR)
 logging.getLogger("pyrogram.connection.connection").setLevel(logging.WARNING)
 
-VERSION = "public-v1"
+VERSION = "public-v2"
 API_ID = int(os.environ.get("API_ID", "0") or 0)
 API_HASH = os.environ.get("API_HASH", "")
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
@@ -45,6 +45,7 @@ BASE_USERNAME_ENV = os.environ.get("BASE_USERNAME", "").strip().lstrip("@").lowe
 PORT = int(os.environ.get("PORT", "8000") or 8000)
 COOLDOWN_HOURS = float(os.environ.get("CREATE_COOLDOWN_HOURS", "24") or 24)
 DB_FILE = os.environ.get("DB_FILE", "data.db")
+BACKUP_CHAT_ID = int(os.environ.get("BACKUP_CHAT_ID", "0") or 0)
 IST = timezone(timedelta(hours=5, minutes=30))
 DAILY_SLOTS = [(9, 0), (14, 0), (19, 0)]  # subah 9, dopahar 2, raat 7 IST
 
@@ -64,7 +65,8 @@ _db_lock = asyncio.Lock()
 
 
 def _db():
-    conn = sqlite3.connect(DB_FILE)
+    conn = sqlite3.connect(DB_FILE, timeout=30)
+    conn.execute("PRAGMA journal_mode=WAL")
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -109,7 +111,8 @@ def chat_save(chat_id, title, username, chat_type, source, added_by):
         "INSERT INTO chats(chat_id,title,username,chat_type,source,added_by,active,created_at) "
         "VALUES(?,?,?,?,?,?,1,?) ON CONFLICT(chat_id) DO UPDATE SET "
         "title=excluded.title, username=excluded.username, chat_type=excluded.chat_type, "
-        "source=excluded.source, added_by=excluded.added_by, active=1",
+        "source=CASE WHEN chats.active=0 THEN excluded.source ELSE chats.source END, "
+        "added_by=CASE WHEN chats.active=0 THEN excluded.added_by ELSE chats.added_by END, active=1",
         (int(chat_id), title or "", username or "", chat_type, source,
          int(added_by), int(time.time())))
     conn.commit()
@@ -185,7 +188,7 @@ def username_candidates(base, kind):
             options = [f"{base}{n}", f"{base}_{n}",
                        f"{base}{n}official", f"the{base}{n}"]
         for cand in options:
-            cand = cand[:32]
+            cand = cand[:32].rstrip("_")
             if valid_username(cand) and cand not in seen:
                 seen.add(cand)
                 yield cand
@@ -359,10 +362,11 @@ async def do_create(client, message, uid):
             if OWNER_ID and OWNER_ID != uid:
                 await make_admin(cid, OWNER_ID, full_privileges())
             chat_save(cid, title, res, kind, "created", uid)
+            schedule_backup()
             results[kind] = (cid, res, title)
             await asyncio.sleep(3)
-        if results.get("channel") or results.get("group"):
-            record_create(uid)
+        if results.get("channel") and results.get("group"):
+            record_create(uid)  # cooldown sirf dono banne par, aadha fail = dobara try
         text = "✅ **Ban gaya!**\n"
         for kind, label in (("channel", "📢 Channel"), ("group", "👥 Group")):
             r = results.get(kind)
@@ -380,9 +384,15 @@ async def do_create(client, message, uid):
 
 # ---------------- add existing channel/group ----------------
 def parse_chat_ref(message):
-    if message.forward_from_chat and message.forward_from_chat.id:
-        return message.forward_from_chat.id
+    origin = getattr(message, "forward_origin", None)
+    if origin is not None:
+        chat = getattr(origin, "chat", None) or getattr(origin, "sender_chat", None)
+        if chat is not None and getattr(chat, "id", None):
+            return chat.id
     text = (message.text or "").strip()
+    m = re.search(r"t\.me/(?:\+|joinchat/)([A-Za-z0-9_-]+)", text)
+    if m:
+        return ("invite", text[text.find("t.me/"):].split()[0])
     m = re.search(r"(?:t\.me/|@)([A-Za-z][A-Za-z0-9_]{4,31})", text)
     if m:
         return m.group(1)
@@ -396,6 +406,14 @@ def parse_chat_ref(message):
 
 async def do_add(client, message, uid):
     ref = parse_chat_ref(message)
+    if isinstance(ref, tuple) and ref[0] == "invite":
+        try:
+            joined = await bot.join_chat("https://" + ref[1])
+            ref = joined.id
+        except Exception as e:
+            await message.reply(f"❌ Invite link se join nahi hua: {e}\n"
+                                f"Bot ko admin banakar @username bhejo.")
+            return
     if ref is None:
         await message.reply("❌ Samajh nahi aaya. Apne channel/group ka "
                             "**@username** bhejo, jaise `@mychannel`")
@@ -408,7 +426,7 @@ async def do_add(client, message, uid):
         return
     ctype = str(getattr(chat.type, "value", chat.type)).lower()
     kind = "channel" if "channel" in ctype else "group"
-    if ctype not in ("channel", "supergroup", "group"):
+    if ctype not in ("channel", "supergroup", "group", "forum"):
         await message.reply("❌ Ye channel/group nahi hai.")
         return
     # Bot admin hai ya nahi
@@ -436,84 +454,198 @@ async def do_add(client, message, uid):
                                 "isliye add nahi kar sakte.")
             return
     chat_save(chat.id, chat.title or "", chat.username or "", kind, "added", uid)
+    schedule_backup()
     link = f"https://t.me/{chat.username}" if chat.username else str(chat.id)
     await message.reply(f"✅ **Connect ho gaya!**\n{chat.title}\n🔗 {link}\n\n"
                         f"Ab ye bot se connected hai.")
 
 
+# ---------------- payload (text/media + formatting) ----------------
+def entities_to_json(entities):
+    out = []
+    for e in entities or []:
+        out.append({"type": getattr(e.type, "name", str(e.type)),
+                    "offset": e.offset, "length": e.length,
+                    "url": getattr(e, "url", None)})
+    return out
+
+
+def entities_from_json(data):
+    if not data:
+        return None
+    from pyrogram import enums
+    from pyrogram.types import MessageEntity
+    out = []
+    for d in data:
+        try:
+            out.append(MessageEntity(
+                type=enums.MessageEntityType[str(d["type"]).upper()],
+                offset=d["offset"], length=d["length"], url=d.get("url")))
+        except Exception:
+            continue
+    return out or None
+
+
+def payload_from_message(message):
+    if message.text and not message.media:
+        return {"kind": "text", "text": message.text,
+                "entities": entities_to_json(message.entities)}
+    for kind in ("photo", "video", "document", "animation", "audio", "voice"):
+        media = getattr(message, kind, None)
+        if media:
+            return {"kind": kind, "file_id": media.file_id,
+                    "caption": message.caption or "",
+                    "entities": entities_to_json(message.caption_entities)}
+    return None
+
+
+async def send_payload(client, chat_id, payload, local_path=None):
+    """Ek chat me payload bhejo. local_path ho to file se (userbot fallback),
+    warna file_id se (bot)."""
+    entities = entities_from_json(payload.get("entities"))
+    if payload["kind"] == "text":
+        return await flood_retry(lambda: client.send_message(
+            chat_id, payload["text"], entities=entities))
+    fn = getattr(client, f"send_{payload['kind']}")
+    source = local_path or payload["file_id"]
+    return await flood_retry(lambda: fn(
+        chat_id, source, caption=payload.get("caption") or None,
+        caption_entities=entities))
+
+
+DEAD_ERRORS = ("chat not found", "bot was kicked", "bot is not a member",
+               "user not participant", "chat_admin_required",
+               "channel_private", "peer_id_invalid", "not a member")
+
+
+def maybe_deactivate(chat_id, err):
+    if any(x in str(err).lower() for x in DEAD_ERRORS):
+        chat_deactivate(chat_id)
+        return True
+    return False
+
+
 # ---------------- send to all connected ----------------
 async def send_copy_to_all(source_msg, chat_type=None):
-    """Owner ka message sab connected chats me copy karo.
-    Returns (ok, fail, fail_list)."""
+    """Owner ka message sab connected chats me bhejo. Bot copy pehle,
+    fail ho to payload se userbot (media download karke). Duplicate nahi."""
+    payload = payload_from_message(source_msg)
     ok, fail, fails = 0, 0, []
+    local_path = None
     for c in chats_all(chat_type):
-        sent = None
-        for client in (bot, userbot):
+        sent, last_err = None, None
+        try:
+            sent = await flood_retry(lambda: bot.copy_message(
+                c["chat_id"], source_msg.chat.id, source_msg.id))
+        except Exception as e:
+            last_err = e
+        if not sent and payload:
             try:
-                sent = await flood_retry(lambda cl=client: cl.copy_message(
-                    c["chat_id"], source_msg.chat.id, source_msg.id))
-                break
-            except Exception:
-                sent = None
+                if payload["kind"] != "text" and not local_path:
+                    local_path = await bot.download_media(source_msg)
+                sent = await send_payload(userbot, c["chat_id"], payload, local_path)
+            except Exception as e:
+                last_err = e
         if sent:
             ok += 1
         else:
             fail += 1
             fails.append(c["username"] or str(c["chat_id"]))
+            if last_err:
+                maybe_deactivate(c["chat_id"], last_err)
         await asyncio.sleep(0.7)
+    if local_path:
+        try:
+            os.remove(local_path)
+        except Exception:
+            pass
     return ok, fail, fails
 
 
 async def send_text_pin_all(text):
+    """Single text sab jagah bhejo + pin karo. Message ek hi baar jayega,
+    pin fail ho to dusra client wahi message pin karega, naya nahi bhejega."""
     ok, fail, fails = 0, 0, []
     for c in chats_all():
-        done = False
+        msg, sender, last_err = None, None, None
         for client in (bot, userbot):
             try:
-                msg = await flood_retry(lambda cl=client: cl.send_message(c["chat_id"], text))
-                await flood_retry(lambda cl=client, m=msg: cl.pin_chat_message(
-                    c["chat_id"], m.id, disable_notification=True))
-                done = True
+                msg = await flood_retry(
+                    lambda cl=client: cl.send_message(c["chat_id"], text))
+                sender = client
                 break
-            except Exception:
-                continue
-        if done:
+            except Exception as e:
+                last_err = e
+        pinned = False
+        if msg:
+            for client in (sender, userbot if sender is bot else bot):
+                try:
+                    await flood_retry(lambda cl=client: cl.pin_chat_message(
+                        c["chat_id"], msg.id, disable_notification=True))
+                    pinned = True
+                    break
+                except Exception as e:
+                    last_err = e
+        if pinned:
             ok += 1
         else:
             fail += 1
             fails.append(c["username"] or str(c["chat_id"]))
+            if last_err and not msg:
+                maybe_deactivate(c["chat_id"], last_err)
         await asyncio.sleep(0.7)
     return ok, fail, fails
 
 
 # ---------------- daily broadcast ----------------
 def daily_payload_from_message(message):
-    if message.text and not message.media:
-        return {"kind": "text", "text": message.text}
-    for kind in ("photo", "video", "document", "animation", "audio", "voice"):
-        media = getattr(message, kind, None)
-        if media:
-            return {"kind": kind, "file_id": media.file_id,
-                    "caption": message.caption or ""}
-    return None
+    return payload_from_message(message)
 
 
 async def send_daily_payload(payload):
     ok, fail = 0, 0
+    local_path = None
     for c in chats_all("channel"):  # daily sirf channels me (owner ka bola)
+        sent, last_err = None, None
         try:
-            if payload["kind"] == "text":
-                await flood_retry(lambda: bot.send_message(c["chat_id"], payload["text"]))
-            else:
-                fn = getattr(bot, f"send_{payload['kind']}")
-                await flood_retry(lambda: fn(c["chat_id"], payload["file_id"],
-                                             caption=payload.get("caption") or None))
-            ok += 1
+            sent = await send_payload(bot, c["chat_id"], payload)
         except Exception as e:
+            last_err = e
+        if not sent:
+            try:
+                if payload["kind"] != "text" and not local_path:
+                    local_path = await bot.download_media(payload["file_id"])
+                sent = await send_payload(userbot, c["chat_id"], payload, local_path)
+            except Exception as e:
+                last_err = e
+        if sent:
+            ok += 1
+        else:
             fail += 1
-            logger.warning("daily fail %s: %s", c["chat_id"], e)
+            logger.warning("daily fail %s: %s", c["chat_id"], last_err)
+            if last_err:
+                maybe_deactivate(c["chat_id"], last_err)
         await asyncio.sleep(0.7)
+    if local_path:
+        try:
+            os.remove(local_path)
+        except Exception:
+            pass
     return ok, fail
+
+
+def mark_past_daily_slots():
+    """Daily set karte time aaj ke guzre hue slot skip mark karo,
+    taaki set karte hi purane broadcast na chalein."""
+    now = datetime.now(IST)
+    conn = _db()
+    for hh, mm in DAILY_SLOTS:
+        if (now.hour, now.minute) >= (hh, mm):
+            slot = f"{now.date().isoformat()} {hh:02d}:{mm:02d}"
+            conn.execute("INSERT OR IGNORE INTO daily_log(slot,ts) VALUES(?,?)",
+                         (slot, int(time.time())))
+    conn.commit()
+    conn.close()
 
 
 async def daily_scheduler():
@@ -521,7 +653,10 @@ async def daily_scheduler():
         try:
             now = datetime.now(IST)
             for hh, mm in DAILY_SLOTS:
-                if now.hour == hh and now.minute == mm:
+                slot_dt = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+                # Slot time ho gaya ho aur 3 ghante ke andar ho to bhejo
+                # (bot band tha to catch-up, usse purana miss chhod do)
+                if slot_dt <= now <= slot_dt + timedelta(hours=3):
                     slot = f"{now.date().isoformat()} {hh:02d}:{mm:02d}"
                     conn = _db()
                     row = conn.execute("SELECT slot FROM daily_log WHERE slot=?",
@@ -547,6 +682,40 @@ async def daily_scheduler():
         except Exception as e:
             logger.warning("daily scheduler error: %s", e)
         await asyncio.sleep(30)
+
+
+# ---------------- DB backup (redeploy par data na ude) ----------------
+async def backup_db():
+    if not BACKUP_CHAT_ID or not os.path.exists(DB_FILE):
+        return
+    try:
+        await bot.send_document(BACKUP_CHAT_ID, DB_FILE,
+                                caption="GROUP_MAKING_DB_BACKUP")
+    except Exception as e:
+        logger.warning("db backup fail: %s", e)
+
+
+def schedule_backup():
+    try:
+        asyncio.create_task(backup_db())
+    except Exception:
+        pass
+
+
+async def restore_db():
+    """DB khaali ho aur BACKUP_CHAT_ID set ho to wahan se latest backup lao."""
+    if not BACKUP_CHAT_ID:
+        return
+    if os.path.exists(DB_FILE) and chats_all():
+        return
+    try:
+        async for msg in bot.get_chat_history(BACKUP_CHAT_ID, limit=50):
+            if msg.document and (msg.caption or "") == "GROUP_MAKING_DB_BACKUP":
+                await bot.download_media(msg, file_name=DB_FILE)
+                logger.info("DB backup restore ho gaya")
+                return
+    except Exception as e:
+        logger.warning("db restore fail: %s", e)
 
 
 # ---------------- handlers ----------------
@@ -595,11 +764,14 @@ async def show_mychats(message, uid):
         await message.reply("📋 Abhi tumhara koi channel/group connected nahi hai.")
         return
     text = "📋 **Tumhare connected chats:**\n"
+    buttons = []
     for c in rows:
         icon = "📢" if c["chat_type"] == "channel" else "👥"
         link = f"https://t.me/{c['username']}" if c["username"] else str(c["chat_id"])
         text += f"\n{icon} {c['title']} — {link}"
-    await message.reply(text)
+        buttons.append([InlineKeyboardButton(
+            f"❌ Hatao: {c['title'][:30]}", callback_data=f"rm:{c['chat_id']}")])
+    await message.reply(text, reply_markup=InlineKeyboardMarkup(buttons))
 
 
 async def owner_panel(message):
@@ -688,6 +860,17 @@ async def callbacks(client, query):
                         "(Post + Pin ON), phir uska **@username** bhejo.")
     elif data == "mychats":
         await show_mychats(msg, uid)
+    elif data.startswith("rm:"):
+        cid = int(data.split(":", 1)[1])
+        conn = _db()
+        row = conn.execute("SELECT * FROM chats WHERE chat_id=?", (cid,)).fetchone()
+        conn.close()
+        if row and (is_owner(uid) or row["added_by"] == uid):
+            chat_deactivate(cid)
+            schedule_backup()
+            await msg.reply(f"❌ Hata diya: {row['title']}")
+        else:
+            await msg.reply("❌ Ye tumhara chat nahi hai.")
     elif data == "help":
         await msg.reply(HELP_TEXT)
     elif data == "done_mode":
@@ -745,6 +928,7 @@ async def state_handler(client, message):
             return
         STATES.pop(uid, None)
         setting_set("base_username", name)
+        schedule_backup()
         await message.reply(f"✅ Base username set: **@{name}**\n"
                             f"Ab milte-julte username aise banenge: "
                             f"@{name}4821, @{name}7392group")
@@ -768,6 +952,8 @@ async def state_handler(client, message):
             return
         STATES.pop(uid, None)
         setting_set("daily_message", json.dumps(payload))
+        mark_past_daily_slots()
+        schedule_backup()
         await message.reply("✅ **Daily broadcast set ho gaya!**\n"
                             "Roz subah 9, dopahar 2 aur raat 7 baje sare "
                             "channels me yahi message automatic jayega.")
@@ -825,6 +1011,7 @@ async def main():
         ])
     except Exception:
         pass
+    await restore_db()
     await health_server()
     asyncio.create_task(daily_scheduler())
     print(f"👉 VERSION: {VERSION} | Bot: @{BOT_USERNAME} | "

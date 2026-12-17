@@ -1,4 +1,4 @@
-# VILLAN PUBLIC BOT (public-v1)
+# VILLAN PUBLIC BOT (public-v2)
 
 Public channel + group banane, connect karne aur sab par broadcast/pin karne wala bot.
 
@@ -41,6 +41,7 @@ Public channel + group banane, connect karne aur sab par broadcast/pin karne wal
 | `OWNER_ID` | Tumhari main ID ka numeric ID |
 | `BASE_USERNAME` | Tumhara 1 username, usi se milte-julte banenge (bot ke Owner Panel se bhi set hota hai) |
 | `PORT` | Health server port (default 8000) |
+| `BACKUP_CHAT_ID` | Private channel ID jahan bot admin ho — data.db backup wahan jayega, redeploy par restore hoga |
 
 Run:
 
@@ -49,7 +50,7 @@ pip install -r requirements.txt
 python main.py
 ```
 
-Log me `VERSION: public-v1` dikhe to bot chal gaya.
+Log me `VERSION: public-v2` dikhe to bot chal gaya.
 
 ## Commands
 
