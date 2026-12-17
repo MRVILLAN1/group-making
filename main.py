@@ -1,4 +1,4 @@
-# VILLAN PUBLIC BOT v2 (sab bugs fix)
+# VILLAN PUBLIC BOT v3 (copyright monitor)
 # Public user command de -> bot auto name/username se public channel + group banaye.
 # Koi bhi apna channel/group add kar sake. Owner main ID se sab connected
 # group/channel par message, pin button se single text pin, aur daily
@@ -35,7 +35,7 @@ logger = logging.getLogger("VILLAN_PUBLIC_BOT")
 logging.getLogger("pyrogram.session.session").setLevel(logging.ERROR)
 logging.getLogger("pyrogram.connection.connection").setLevel(logging.WARNING)
 
-VERSION = "public-v2"
+VERSION = "public-v3"
 API_ID = int(os.environ.get("API_ID", "0") or 0)
 API_HASH = os.environ.get("API_HASH", "")
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
@@ -46,6 +46,7 @@ PORT = int(os.environ.get("PORT", "8000") or 8000)
 COOLDOWN_HOURS = float(os.environ.get("CREATE_COOLDOWN_HOURS", "24") or 24)
 DB_FILE = os.environ.get("DB_FILE", "data.db")
 BACKUP_CHAT_ID = int(os.environ.get("BACKUP_CHAT_ID", "0") or 0)
+UPDATES_CHANNEL_ID = int(os.environ.get("UPDATES_CHANNEL_ID", "0") or 0)
 IST = timezone(timedelta(hours=5, minutes=30))
 DAILY_SLOTS = [(9, 0), (14, 0), (19, 0)]  # subah 9, dopahar 2, raat 7 IST
 
@@ -81,6 +82,8 @@ def db_init():
     CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT);
     CREATE TABLE IF NOT EXISTS creates(user_id INTEGER, ts INTEGER);
     CREATE TABLE IF NOT EXISTS daily_log(slot TEXT PRIMARY KEY, ts INTEGER);
+    CREATE TABLE IF NOT EXISTS copyright_alerts(
+        chat_id INTEGER PRIMARY KEY, state TEXT, alerted_at INTEGER);
     """)
     conn.commit()
     conn.close()
@@ -718,6 +721,126 @@ async def restore_db():
         logger.warning("db restore fail: %s", e)
 
 
+
+# ---------------- copyright monitor (din me ek baar subah 9) ----------------
+async def post_update(text):
+    """Updates channel me post karo, owner ko bhi DM karo."""
+    posted = False
+    if UPDATES_CHANNEL_ID:
+        for client in (bot, userbot):
+            try:
+                await flood_retry(lambda cl=client: cl.send_message(
+                    UPDATES_CHANNEL_ID, text))
+                posted = True
+                break
+            except Exception as e:
+                logger.warning("updates channel post fail: %s", e)
+    if OWNER_ID:
+        try:
+            await bot.send_message(OWNER_ID, text)
+        except Exception:
+            pass
+    return posted
+
+
+def alert_state(chat_id):
+    conn = _db()
+    row = conn.execute("SELECT state FROM copyright_alerts WHERE chat_id=?",
+                       (int(chat_id),)).fetchone()
+    conn.close()
+    return row["state"] if row else ""
+
+
+def set_alert_state(chat_id, state):
+    conn = _db()
+    conn.execute("INSERT INTO copyright_alerts(chat_id,state,alerted_at) VALUES(?,?,?) "
+                 "ON CONFLICT(chat_id) DO UPDATE SET state=excluded.state, "
+                 "alerted_at=excluded.alerted_at",
+                 (int(chat_id), state, int(time.time())))
+    conn.commit()
+    conn.close()
+
+
+async def check_copyright_all():
+    """Sab connected channels check karo. Copyright/restriction aaye to
+    updates channel me ek baar update karo, roz repeat nahi."""
+    found = 0
+    for c in chats_all("channel"):
+        state, detail = "ok", ""
+        chat = None
+        last_err = None
+        for client in (userbot, bot):
+            try:
+                chat = await flood_retry(lambda cl=client: cl.get_chat(c["chat_id"]))
+                break
+            except Exception as e:
+                last_err = e
+        if chat is None:
+            state = "inaccessible"
+            detail = str(last_err)
+        else:
+            reasons = []
+            for r in getattr(chat, "restrictions", None) or []:
+                reasons.append(" ".join(str(x) for x in (
+                    getattr(r, "platform", ""), getattr(r, "reason", ""),
+                    getattr(r, "text", "")) if x))
+            joined = " | ".join(reasons)
+            if getattr(chat, "is_banned", False):
+                state, detail = "banned", joined or "channel banned hai"
+            elif getattr(chat, "is_restricted", False) or reasons:
+                if "copyright" in joined.lower() or "dmca" in joined.lower():
+                    state = "copyright"
+                else:
+                    state = "restricted"
+                detail = joined
+        prev = alert_state(c["chat_id"])
+        if state != "ok" and state != prev:
+            found += 1
+            link = f"https://t.me/{c['username']}" if c["username"] else str(c["chat_id"])
+            label = {"copyright": "©️ COPYRIGHT aa gaya",
+                     "restricted": "⚠️ Channel restricted ho gaya",
+                     "banned": "🚫 Channel banned ho gaya",
+                     "inaccessible": "❌ Channel access nahi ho raha (band/copyright ho sakta hai)"}[state]
+            await post_update(
+                f"{label}\n\n📢 {c['title']}\n🔗 {link}\n"
+                f"📝 Detail: {detail[:300] if detail else state}\n"
+                f"🕘 Check: {datetime.now(IST).strftime('%d-%m-%Y %H:%M')} IST")
+            set_alert_state(c["chat_id"], state)
+            schedule_backup()
+        elif state == "ok" and prev and prev != "ok":
+            link = f"https://t.me/{c['username']}" if c["username"] else str(c["chat_id"])
+            await post_update(f"✅ Channel theek ho gaya\n\n📢 {c['title']}\n🔗 {link}")
+            set_alert_state(c["chat_id"], "ok")
+            schedule_backup()
+        await asyncio.sleep(1)
+    setting_set("copyright_last_check", datetime.now(IST).strftime("%d-%m-%Y %H:%M"))
+    return found
+
+
+async def copyright_scheduler():
+    while True:
+        try:
+            now = datetime.now(IST)
+            slot_dt = now.replace(hour=9, minute=0, second=0, microsecond=0)
+            if slot_dt <= now <= slot_dt + timedelta(hours=3):
+                slot = f"copyright-{now.date().isoformat()}"
+                conn = _db()
+                row = conn.execute("SELECT slot FROM daily_log WHERE slot=?",
+                                   (slot,)).fetchone()
+                if not row:
+                    conn.execute("INSERT INTO daily_log(slot,ts) VALUES(?,?)",
+                                 (slot, int(time.time())))
+                    conn.commit()
+                    conn.close()
+                    found = await check_copyright_all()
+                    logger.info("COPYRIGHT check done, naye alert=%s", found)
+                else:
+                    conn.close()
+        except Exception as e:
+            logger.warning("copyright scheduler error: %s", e)
+        await asyncio.sleep(60)
+
+
 # ---------------- handlers ----------------
 @bot.on_message(filters.command("start") & filters.private)
 async def start_handler(client, message):
@@ -783,7 +906,9 @@ async def owner_panel(message):
             f"📢 Connected channels: `{n_ch}`\n"
             f"👥 Connected groups: `{n_gr}`\n"
             f"🔤 Base username: `@{base_username() or 'set nahi hai'}`\n"
-            f"📅 Daily broadcast: `{'set hai (9, 2, raat 7)' if daily else 'set nahi hai'}`")
+            f"📅 Daily broadcast: `{'set hai (9, 2, raat 7)' if daily else 'set nahi hai'}`\n"
+            f"©️ Updates channel: `{'set hai' if UPDATES_CHANNEL_ID else 'env me UPDATES_CHANNEL_ID nahi hai'}`\n"
+            f"©️ Copyright last check: `{setting_get('copyright_last_check') or 'abhi nahi hua'}`")
     kb = InlineKeyboardMarkup([
         [InlineKeyboardButton("📢 Broadcast", callback_data="broadcast"),
          InlineKeyboardButton("📌 Pin", callback_data="pin")],
@@ -791,6 +916,7 @@ async def owner_panel(message):
          InlineKeyboardButton("📅 Daily Off", callback_data="daily_off")],
         [InlineKeyboardButton("🔤 Set Base Username", callback_data="set_base"),
          InlineKeyboardButton("📋 Sab Connected", callback_data="list_all")],
+        [InlineKeyboardButton("©️ Copyright Check Abhi", callback_data="copyright_check")],
     ])
     await message.reply(text, reply_markup=kb)
 
@@ -877,7 +1003,7 @@ async def callbacks(client, query):
         STATES.pop(uid, None)
         await msg.reply("✅ Mode band ho gaya.", reply_markup=start_keyboard(uid))
     elif data in ("broadcast", "pin", "daily_set", "daily_off", "panel",
-                  "set_base", "list_all"):
+                  "set_base", "list_all", "copyright_check"):
         if not is_owner(uid):
             await msg.reply("❌ Ye sirf owner ke liye hai.")
             return
@@ -894,6 +1020,10 @@ async def callbacks(client, query):
             await owner_panel(msg)
         elif data == "set_base":
             await ask_set_base(msg, uid)
+        elif data == "copyright_check":
+            status = await msg.reply("©️ Sab channels check ho rahe hain...")
+            found = await check_copyright_all()
+            await status.edit(f"©️ Copyright check ho gaya. Naye alert: `{found}`")
         elif data == "list_all":
             rows = chats_all()
             if not rows:
@@ -1014,6 +1144,7 @@ async def main():
     await restore_db()
     await health_server()
     asyncio.create_task(daily_scheduler())
+    asyncio.create_task(copyright_scheduler())
     print(f"👉 VERSION: {VERSION} | Bot: @{BOT_USERNAME} | "
           f"Base: @{base_username() or 'set nahi'}", flush=True)
     await idle()
