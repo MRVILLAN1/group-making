@@ -1,4 +1,4 @@
-# VILLAN PUBLIC BOT v4 (copyright creator username)
+# VILLAN PUBLIC BOT v5 (remove copyright delete button)
 # Public user command de -> bot auto name/username se public channel + group banaye.
 # Koi bhi apna channel/group add kar sake. Owner main ID se sab connected
 # group/channel par message, pin button se single text pin, aur daily
@@ -35,7 +35,7 @@ logger = logging.getLogger("VILLAN_PUBLIC_BOT")
 logging.getLogger("pyrogram.session.session").setLevel(logging.ERROR)
 logging.getLogger("pyrogram.connection.connection").setLevel(logging.WARNING)
 
-VERSION = "public-v4"
+VERSION = "public-v5"
 API_ID = int(os.environ.get("API_ID", "0") or 0)
 API_HASH = os.environ.get("API_HASH", "")
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
@@ -729,21 +729,21 @@ async def restore_db():
 
 
 # ---------------- copyright monitor (din me ek baar subah 9) ----------------
-async def post_update(text):
+async def post_update(text, reply_markup=None):
     """Updates channel me post karo, owner ko bhi DM karo."""
     posted = False
     if UPDATES_CHANNEL_ID:
         for client in (bot, userbot):
             try:
                 await flood_retry(lambda cl=client: cl.send_message(
-                    UPDATES_CHANNEL_ID, text))
+                    UPDATES_CHANNEL_ID, text, reply_markup=reply_markup))
                 posted = True
                 break
             except Exception as e:
                 logger.warning("updates channel post fail: %s", e)
     if OWNER_ID:
         try:
-            await bot.send_message(OWNER_ID, text)
+            await bot.send_message(OWNER_ID, text, reply_markup=reply_markup)
         except Exception:
             pass
     return posted
@@ -826,7 +826,10 @@ async def check_copyright_all():
                 f"{label}\n\n📢 {c['title']}\n🔗 {link}\n"
                 f"👤 Creator: {await creator_label(c)}\n"
                 f"📝 Detail: {detail[:300] if detail else state}\n"
-                f"🕘 Check: {datetime.now(IST).strftime('%d-%m-%Y %H:%M')} IST")
+                f"🕘 Check: {datetime.now(IST).strftime('%d-%m-%Y %H:%M')} IST",
+                reply_markup=InlineKeyboardMarkup([[
+                    InlineKeyboardButton("🗑 Remove Copyright (Channel Delete)",
+                                         callback_data=f"delcr:{c['chat_id']}")]]))
             set_alert_state(c["chat_id"], state)
             schedule_backup()
         elif state == "ok" and prev and prev != "ok":
@@ -863,6 +866,30 @@ async def copyright_scheduler():
             logger.warning("copyright scheduler error: %s", e)
         await asyncio.sleep(60)
 
+
+
+def copyright_channels():
+    conn = _db()
+    rows = conn.execute(
+        "SELECT c.* FROM chats c JOIN copyright_alerts a ON a.chat_id=c.chat_id "
+        "WHERE c.active=1 AND a.state IN ('copyright','restricted','banned','inaccessible') "
+        "ORDER BY a.alerted_at").fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+
+async def delete_copyright_channel(chat_id):
+    """Copyright wala channel delete karo (creator account se).
+    Returns (ok, error)."""
+    try:
+        peer = await userbot.resolve_peer(int(chat_id))
+        await userbot.invoke(raw.functions.channels.DeleteChannel(channel=peer))
+    except Exception as e:
+        return False, str(e)
+    chat_deactivate(chat_id)
+    set_alert_state(chat_id, "deleted")
+    schedule_backup()
+    return True, ""
 
 # ---------------- handlers ----------------
 @bot.on_message(filters.command("start") & filters.private)
@@ -939,7 +966,8 @@ async def owner_panel(message):
          InlineKeyboardButton("📅 Daily Off", callback_data="daily_off")],
         [InlineKeyboardButton("🔤 Set Base Username", callback_data="set_base"),
          InlineKeyboardButton("📋 Sab Connected", callback_data="list_all")],
-        [InlineKeyboardButton("©️ Copyright Check Abhi", callback_data="copyright_check")],
+        [InlineKeyboardButton("©️ Copyright Check Abhi", callback_data="copyright_check"),
+         InlineKeyboardButton("🗑 Remove Copyright", callback_data="remove_copyright")],
     ])
     await message.reply(text, reply_markup=kb)
 
@@ -1009,6 +1037,42 @@ async def callbacks(client, query):
                         "(Post + Pin ON), phir uska **@username** bhejo.")
     elif data == "mychats":
         await show_mychats(msg, uid)
+    elif data.startswith("delcr:") or data.startswith("delcryes:"):
+        if not is_owner(uid):
+            await msg.reply("❌ Ye sirf owner ke liye hai.")
+            return
+        cid = int(data.split(":", 1)[1])
+        conn = _db()
+        row = conn.execute("SELECT * FROM chats WHERE chat_id=?", (cid,)).fetchone()
+        conn.close()
+        if not row:
+            await msg.reply("❌ Channel list me nahi mila.")
+            return
+        c = dict(row)
+        if data.startswith("delcr:"):
+            kb = InlineKeyboardMarkup([
+                [InlineKeyboardButton("✅ Ha, channel delete karo",
+                                      callback_data=f"delcryes:{cid}")],
+                [InlineKeyboardButton("❌ Cancel", callback_data="done_mode")]])
+            await msg.reply(
+                f"🗑 **Pakka delete karna hai?**\n\n📢 {c['title']}\n"
+                f"🔗 https://t.me/{c['username'] if c['username'] else cid}\n"
+                f"👤 Creator: {await creator_label(c)}\n\n"
+                f"⚠️ Delete ke baad channel wapas nahi aayega.", reply_markup=kb)
+            return
+        ok, err = await delete_copyright_channel(cid)
+        if ok:
+            text = (f"🗑 Copyright wala channel delete kar diya\n\n"
+                    f"📢 {c['title']}\n"
+                    f"🔗 https://t.me/{c['username'] if c['username'] else cid}\n"
+                    f"👤 Creator: {await creator_label(c)}")
+            await msg.reply("✅ " + text)
+            await post_update(text)
+        else:
+            await msg.reply(f"❌ Channel delete nahi hua: {err}\n"
+                            f"Ye channel dusre account ka hai to wahi owner delete "
+                            f"kar sakta hai. List se hatana hai to My Chats me "
+                            f"❌ Hatao button dabao.")
     elif data.startswith("rm:"):
         cid = int(data.split(":", 1)[1])
         conn = _db()
@@ -1026,7 +1090,7 @@ async def callbacks(client, query):
         STATES.pop(uid, None)
         await msg.reply("✅ Mode band ho gaya.", reply_markup=start_keyboard(uid))
     elif data in ("broadcast", "pin", "daily_set", "daily_off", "panel",
-                  "set_base", "list_all", "copyright_check"):
+                  "set_base", "list_all", "copyright_check", "remove_copyright"):
         if not is_owner(uid):
             await msg.reply("❌ Ye sirf owner ke liye hai.")
             return
@@ -1043,6 +1107,20 @@ async def callbacks(client, query):
             await owner_panel(msg)
         elif data == "set_base":
             await ask_set_base(msg, uid)
+        elif data == "remove_copyright":
+            rows = copyright_channels()
+            if not rows:
+                await msg.reply("🗑 Abhi koi copyright wala channel nahi hai.")
+            else:
+                buttons = []
+                text = "🗑 **Copyright wale channels — delete karne ke liye chuno:**\n"
+                for c in rows:
+                    text += (f"\n📢 {c['title']} — "
+                             f"https://t.me/{c['username'] if c['username'] else c['chat_id']}")
+                    buttons.append([InlineKeyboardButton(
+                        f"🗑 Delete: {c['title'][:30]}",
+                        callback_data=f"delcr:{c['chat_id']}")])
+                await msg.reply(text, reply_markup=InlineKeyboardMarkup(buttons))
         elif data == "copyright_check":
             status = await msg.reply("©️ Sab channels check ho rahe hain...")
             found = await check_copyright_all()

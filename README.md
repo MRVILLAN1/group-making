@@ -1,4 +1,4 @@
-# VILLAN PUBLIC BOT (public-v4)
+# VILLAN PUBLIC BOT (public-v5)
 
 Public channel + group banane, connect karne aur sab par broadcast/pin karne wala bot.
 
@@ -17,7 +17,7 @@ Public channel + group banane, connect karne aur sab par broadcast/pin karne wal
    group + channel dono par jata hai.
 5. **Pin button**: owner jo **single text** bheje, wahi sab jagah jaakar pin ho jata hai.
    Video/PDF ke sath wala text pin nahi hota.
-6. **Copyright monitor**: roz subah 9 baje sab connected channels check hote hain. Kisi par copyright/restriction/ban aaye to `UPDATES_CHANNEL_ID` wale updates channel me update post hota hai — channel link + creator ka username (numeric ID nahi) ke sath, ek baar, roz repeat nahi aur owner ko DM bhi jata hai. Owner Panel se abhi check bhi kar sakte ho.
+6. **Copyright monitor**: roz subah 9 baje sab connected channels check hote hain. Kisi par copyright/restriction/ban aaye to `UPDATES_CHANNEL_ID` wale updates channel me update post hota hai — channel link + creator ka username (numeric ID nahi) ke sath, ek baar, roz repeat nahi aur owner ko DM bhi jata hai. Owner Panel se abhi check bhi kar sakte ho. **Remove Copyright** button (alert message par bhi, Owner Panel me bhi) copyright wale channel ko confirm karke delete kar deta hai — sirf owner daba sakta hai, aur sirf wahi channel delete hoga jiska owner creator account hai.
 7. **Daily broadcast**: owner button se ek message set kare, wahi roz
    **subah 9, dopahar 2, raat 7 (IST)** sare channels me automatic jata hai.
 
@@ -52,7 +52,7 @@ pip install -r requirements.txt
 python main.py
 ```
 
-Log me `VERSION: public-v4` dikhe to bot chal gaya.
+Log me `VERSION: public-v5` dikhe to bot chal gaya.
 
 ## Commands
 
