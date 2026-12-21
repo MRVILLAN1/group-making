@@ -1,4 +1,4 @@
-# VILLAN PUBLIC BOT v9 (per-user login, no session env)
+# VILLAN PUBLIC BOT public-v10 (per-user login, no session env)
 # Public user name + base username de -> bot 10 public channel banaye.
 # Koi bhi apna channel/group add kar sake. Owner main ID se sab connected
 # group/channel par message, pin button se single text pin, aur daily
@@ -36,7 +36,7 @@ logger = logging.getLogger("VILLAN_PUBLIC_BOT")
 logging.getLogger("pyrogram.session.session").setLevel(logging.ERROR)
 logging.getLogger("pyrogram.connection.connection").setLevel(logging.WARNING)
 
-VERSION = "public-v9"
+VERSION = "public-v10"  # public-v10: ek Broadcast button se channel videos bhi
 def _env_int(name, default=0):
     try:
         return int(os.environ.get(name, "") or default)
@@ -69,6 +69,7 @@ BOT_USERNAME = None
 USER_CLIENTS = {}   # uid -> logged-in Client
 LOGIN_TEMPS = {}    # uid -> {client, phone, phone_code_hash}
 LIVE = {"task": None, "process": None, "started_at": None, "videos": 0, "stopping": False}
+CHANNEL_BROADCAST = {"running": False}  # public-v10: ek time par ek channel broadcast
 
 # ---------------- DB ----------------
 _db_lock = asyncio.Lock()
@@ -96,7 +97,11 @@ def db_init():
         created_at INTEGER);
     CREATE TABLE IF NOT EXISTS copyright_alerts(
         chat_id INTEGER PRIMARY KEY, state TEXT, alerted_at INTEGER);
-    """)
+    CREATE TABLE IF NOT EXISTS channel_broadcast_sent(
+        source_chat_id INTEGER, dest_chat_id INTEGER, message_id INTEGER,
+        sent_at INTEGER,
+        PRIMARY KEY(source_chat_id, dest_chat_id, message_id));
+    """)  # public-v10: dobara chalane par duplicate video na jaye
     cols = [r[1] for r in conn.execute("PRAGMA table_info(chats)").fetchall()]
     if "creator_username" not in cols:
         conn.execute("ALTER TABLE chats ADD COLUMN creator_username TEXT DEFAULT ''")
@@ -167,6 +172,31 @@ def chat_deactivate(chat_id):
     conn.commit()
     conn.close()
 
+
+
+# public-v10: channel broadcast duplicate record
+def channel_broadcast_done_ids(source_chat_id, dest_chat_id):
+    conn = _db()
+    rows = conn.execute(
+        "SELECT message_id FROM channel_broadcast_sent "
+        "WHERE source_chat_id=? AND dest_chat_id=?",
+        (int(source_chat_id), int(dest_chat_id))).fetchall()
+    conn.close()
+    return {int(r["message_id"]) for r in rows}
+
+
+def channel_broadcast_mark(source_chat_id, dest_chat_id, message_ids):
+    ids = [int(x) for x in message_ids]
+    if not ids:
+        return
+    conn = _db()
+    conn.executemany(
+        "INSERT OR IGNORE INTO channel_broadcast_sent"
+        "(source_chat_id,dest_chat_id,message_id,sent_at) VALUES(?,?,?,?)",
+        [(int(source_chat_id), int(dest_chat_id), mid, int(time.time()))
+         for mid in ids])
+    conn.commit()
+    conn.close()
 
 def last_create_ts(uid):
     conn = _db()
@@ -762,6 +792,295 @@ async def send_text_pin_all(text, entities=None):
                 maybe_deactivate(c["chat_id"], last_err)
         await asyncio.sleep(0.7)
     return ok, fail, fails
+
+
+
+# ---------------- public-v10: ek Broadcast button, channel videos ----------------
+def parse_public_channel_link(message):
+    """Sirf akela public channel link/@username mile to username do.
+    Normal broadcast text ke beech wala link channel broadcast nahi banega."""
+    if not message.text or message.media:
+        return None
+    text = message.text.strip()
+    m = re.fullmatch(
+        r"(?:https?://)?(?:t\.me|telegram\.me)/"
+        r"([A-Za-z][A-Za-z0-9_]{4,31})(?:/\d+)?/?",
+        text, flags=re.IGNORECASE)
+    if m:
+        return m.group(1)
+    m = re.fullmatch(r"@([A-Za-z][A-Za-z0-9_]{4,31})", text)
+    if m:
+        return m.group(1)
+    return None
+
+
+async def flood_retry_long(coro_fn, attempts=12):
+    """Bade broadcast me FloodWait aaye to utna ruk kar wahi kaam dobara.
+    Ek hi retry par haar nahi manega."""
+    last_err = None
+    for _ in range(attempts):
+        try:
+            return await coro_fn()
+        except FloodWait as e:
+            last_err = e
+            await asyncio.sleep(min(int(e.value) + 1, 300))
+    raise last_err
+
+
+def _forwarded_source_ids(result, chunk_ids):
+    """Forward result se source message IDs pehchano, taaki partial
+    success par galat video duplicate-record me mark na ho."""
+    messages = result if isinstance(result, (list, tuple)) else [result]
+    messages = [m for m in messages if m is not None]
+    if len(messages) == len(chunk_ids):
+        return list(chunk_ids), len(messages)
+    found = []
+    wanted = set(chunk_ids)
+    for msg in messages:
+        candidates = [getattr(msg, "forward_from_message_id", None)]
+        origin = getattr(msg, "forward_origin", None)
+        if origin is not None:
+            candidates.extend([
+                getattr(origin, "message_id", None),
+                getattr(origin, "id", None),
+            ])
+        for cand in candidates:
+            try:
+                cand = int(cand)
+            except (TypeError, ValueError):
+                continue
+            if cand in wanted and cand not in found:
+                found.append(cand)
+                break
+    return found, len(messages)
+
+
+def _is_fatal_broadcast_error(err):
+    text = str(err).lower()
+    return any(x in text for x in (
+        "chat_admin_required", "channel_private", "peer_id_invalid",
+        "bot was kicked", "bot is not a member", "user not participant",
+        "chat not found", "not a member", "forwards_restricted",
+        "chat_forwards_restricted", "protected content"))
+
+
+def _safe_display(text):
+    return re.sub(r"[*_`\[\]]", "", str(text or ""))[:120]
+
+
+async def _edit_status(status, text, reply_markup=None):
+    try:
+        await status.edit(text, reply_markup=reply_markup)
+    except Exception:
+        pass
+
+
+async def run_channel_broadcast(status, source_ref):
+    """Public source channel ki saari videos sab connected chats me forward.
+    Bot source aur destinations me admin hona chahiye. Nayi videos ke liye
+    auto-forward nahi hai; owner dobara link dega to sirf bachi hui jayengi."""
+    done_kb = InlineKeyboardMarkup([[InlineKeyboardButton(
+        "❌ Done / Band karo", callback_data="done_mode")]])
+    try:
+        try:
+            source = await flood_retry_long(lambda: bot.get_chat(source_ref))
+        except Exception as e:
+            await _edit_status(
+                status,
+                f"❌ Public channel nahi mila: {e}\n"
+                "Sahi channel link bhejo, aur bot ko us channel me "
+                "**admin** banao.", done_kb)
+            return
+        ctype = str(getattr(source.type, "value", source.type)).lower()
+        if ctype != "channel" or not getattr(source, "username", None):
+            await _edit_status(
+                status,
+                "❌ Ye public channel nahi hai. Broadcast ke liye public "
+                "channel ka link bhejo, jaise `https://t.me/channelname`.",
+                done_kb)
+            return
+        # public-v10: source me bot admin pakka check karo
+        try:
+            member = await flood_retry_long(
+                lambda: bot.get_chat_member(source.id, BOT_ID))
+            member_status = str(
+                getattr(member.status, "value", member.status)).lower()
+            if member_status not in ("administrator", "creator", "owner"):
+                raise RuntimeError("bot admin nahi hai")
+        except Exception:
+            await _edit_status(
+                status,
+                f"❌ Bot **{_safe_display(source.title or source.username)}** me admin nahi hai.\n"
+                "Pehle bot ko source channel me **admin** banao, phir "
+                "Broadcast button se wahi link dobara bhejo.", done_kb)
+            return
+
+        destinations = [c for c in chats_all()
+                        if int(c["chat_id"]) != int(source.id)]
+        if not destinations:
+            await _edit_status(
+                status,
+                "❌ Abhi koi connected group/channel nahi hai. Pehle "
+                "destination connect karo, phir channel link bhejo.", done_kb)
+            return
+
+        await _edit_status(
+            status,
+            f"📢 **Channel broadcast shuru**\n"
+            f"Source: **{_safe_display(source.title or source.username)}**\n"
+            f"🎬 Videos dhoondh raha hoon...")
+        video_ids = []
+        offset_id = 0
+        while True:
+            async def fetch_batch(oid=offset_id):
+                return [msg async for msg in bot.get_chat_history(
+                    source.id, limit=200, offset_id=oid)]
+            batch = await flood_retry_long(fetch_batch)
+            if not batch:
+                break
+            for msg in batch:
+                document = getattr(msg, "document", None)
+                mime = str(getattr(document, "mime_type", "") or "").lower()
+                if getattr(msg, "video", None) or mime.startswith("video/"):
+                    video_ids.append(int(msg.id))
+            offset_id = int(batch[-1].id)
+            if len(batch) < 200:
+                break
+        video_ids.reverse()  # public-v10: purani se nayi, numberwise order
+        if not video_ids:
+            await _edit_status(
+                status,
+                f"❌ **{_safe_display(source.title or source.username)}** me koi video nahi mili.",
+                done_kb)
+            return
+
+        total_videos = len(video_ids)
+        total_dests = len(destinations)
+        sent_total = skipped_total = failed_total = 0
+        completed_dests = 0
+        fail_reports = []
+        last_progress = 0.0
+
+        async def progress(dest_title="", force=False):
+            nonlocal last_progress
+            now = time.time()
+            if not force and now - last_progress < 5:
+                return
+            last_progress = now
+            current = f"\n📍 Abhi: **{dest_title}**" if dest_title else ""
+            await _edit_status(
+                status,
+                f"📢 **Channel broadcast chal raha hai**\n"
+                f"Source: **{_safe_display(source.title or source.username)}**\n"
+                f"🎬 Videos: `{total_videos}` • Destination: "
+                f"`{completed_dests}/{total_dests}` ho gaya{current}\n"
+                f"✅ Forward: `{sent_total}` • ⏭ Duplicate skip: "
+                f"`{skipped_total}` • ❌ Fail: `{failed_total}`\n"
+                "⏳ FloodWait aaya to bot ruk kar apne aap aage badhega.")
+
+        await progress(force=True)
+        for dest in destinations:
+            dest_id = int(dest["chat_id"])
+            dest_title = _safe_display(dest.get("title") or dest.get("username") or str(dest_id))
+            already = channel_broadcast_done_ids(source.id, dest_id)
+            pending = [mid for mid in video_ids if mid not in already]
+            skipped_total += total_videos - len(pending)
+            dest_sent = dest_failed = 0
+            dest_error = ""
+            await progress(dest_title, force=True)
+
+            # public-v10: 20-20 ke hisse, taaki 300+ videos par bhi
+            # FloodWait sambhle aur progress beech-beech me dikhe.
+            for start in range(0, len(pending), 20):
+                chunk = pending[start:start + 20]
+                try:
+                    result = await flood_retry_long(
+                        lambda ids=list(chunk): bot.forward_messages(
+                            dest_id, source.id, ids))
+                    sent_ids, returned = _forwarded_source_ids(result, chunk)
+                    if sent_ids:
+                        channel_broadcast_mark(source.id, dest_id, sent_ids)
+                    dest_sent += len(sent_ids)
+                    sent_total += len(sent_ids)
+                    missing = len(chunk) - len(sent_ids)
+                    if missing:
+                        dest_failed += missing
+                        dest_error = (
+                            f"{returned}/{len(chunk)} forward hue; "
+                            "baaki ka source ID pakka nahi mila")
+                except Exception as bulk_err:
+                    if _is_fatal_broadcast_error(bulk_err):
+                        dest_failed += len(pending) - start
+                        dest_error = str(bulk_err)
+                        break
+                    # public-v10: poora hissa fail ho to ek-ek try karo,
+                    # ek kharab video baaki videos ko na roke.
+                    fatal_midway = False
+                    for pos, mid in enumerate(chunk):
+                        try:
+                            await flood_retry_long(
+                                lambda one=mid: bot.forward_messages(
+                                    dest_id, source.id, one))
+                            channel_broadcast_mark(source.id, dest_id, [mid])
+                            dest_sent += 1
+                            sent_total += 1
+                        except Exception as e:
+                            dest_error = str(e)
+                            if _is_fatal_broadcast_error(e):
+                                dest_failed += len(chunk) - pos
+                                fatal_midway = True
+                                break
+                            dest_failed += 1
+                        await asyncio.sleep(0.35)
+                    if fatal_midway:
+                        # Is destination ki baaki pending videos bhi fail
+                        # gin lo, warna report total se kam dikhega.
+                        dest_failed += len(pending) - (start + len(chunk))
+                        break
+                    if dest_failed and not dest_error:
+                        dest_error = str(bulk_err)
+                await progress(dest_title)
+                await asyncio.sleep(1)
+
+            failed_total += dest_failed
+            completed_dests += 1
+            if dest_failed:
+                label = _safe_display(dest.get("username") or dest_title)
+                fail_reports.append(
+                    f"{label}: {dest_failed} fail"
+                    + (f" ({_safe_display(dest_error[:100])})" if dest_error else ""))
+                if dest_error:
+                    maybe_deactivate(dest_id, dest_error)
+            if completed_dests % 5 == 0:
+                schedule_backup()
+            await progress(force=True)
+            await asyncio.sleep(1)
+
+        text = (
+            f"✅ **Channel broadcast ho gaya!**\n"
+            f"Source: **{_safe_display(source.title or source.username)}**\n"
+            f"🎬 Videos: `{total_videos}` • Destination: `{total_dests}`\n"
+            f"✅ Forward: `{sent_total}` • ⏭ Duplicate skip: "
+            f"`{skipped_total}` • ❌ Fail: `{failed_total}`\n"
+            "Dobara wahi link bhejoge to pehle gayi videos duplicate "
+            "nahi jayengi, sirf bachi/nayi jayengi.")
+        if fail_reports:
+            text += "\n\n❌ **Fail destination:**\n" + "\n".join(
+                fail_reports[:15])
+            if len(fail_reports) > 15:
+                text += f"\n...aur {len(fail_reports) - 15} destination fail"
+        text += "\n\nAgla message/link bhejo, ya Done dabao."
+        await _edit_status(status, text, done_kb)
+    except Exception as e:
+        logger.exception("channel broadcast fail")
+        await _edit_status(
+            status,
+            f"❌ Channel broadcast ruk gaya: {e}\n"
+            "Jo videos ja chuki hain wo record ho gayi hain; dobara link "
+            "bhejoge to duplicate nahi jayengi.", done_kb)
+    finally:
+        CHANNEL_BROADCAST["running"] = False
+        schedule_backup()
 
 
 # ---------------- daily broadcast ----------------
@@ -1407,9 +1726,17 @@ async def ask_broadcast(message, uid):
     STATES[uid] = "broadcast"
     kb = InlineKeyboardMarkup([[InlineKeyboardButton("❌ Done / Band karo",
                                                       callback_data="done_mode")]])
-    await message.reply("📢 **Broadcast mode ON**\nJo message bhejoge (text / photo / "
-                        "video / PDF), wahi sare connected group + channel me jayega.\n"
-                        "Bahot sare bhej sakte ho, ek-ek karke. Khatam ho to Done dabao.",
+    # public-v10: Broadcast button ek hi hai; link = channel videos,
+    # normal message = purana ek-message broadcast.
+    await message.reply("📢 **Broadcast mode ON**\n"
+                        "1️⃣ **Public channel ka link** bhejoge to us channel ki "
+                        "**saari videos** sare connected group + channel me "
+                        "forward ho jayengi. Bot source channel aur sab "
+                        "destination me **admin** hona chahiye.\n"
+                        "2️⃣ **Normal message** (text / photo / video / PDF) "
+                        "bhejoge to wahi ek message sare connected group + "
+                        "channel me jayega.\n"
+                        "Khatam ho to Done dabao.",
                         reply_markup=kb)
 
 
@@ -1690,6 +2017,25 @@ async def state_handler(client, message):
                             "Roz subah 9, dopahar 2 aur raat 7 baje sare "
                             "channels me yahi message automatic jayega.")
     elif mode == "broadcast" and is_owner(uid):
+        # public-v10: akela public channel link aaye to channel broadcast;
+        # baaki har message par purana broadcast hi chalega.
+        source_ref = parse_public_channel_link(message)
+        if source_ref:
+            if CHANNEL_BROADCAST["running"]:
+                await message.reply(
+                    "⏳ Ek channel broadcast pehle se chal raha hai. "
+                    "Wo khatam ho jaye, phir dusra link bhejo.")
+                return
+            CHANNEL_BROADCAST["running"] = True
+            status = await message.reply(
+                "📢 Public channel check ho raha hai...")
+            asyncio.create_task(run_channel_broadcast(status, source_ref))
+            return
+        if CHANNEL_BROADCAST["running"]:
+            await message.reply(
+                "⏳ Channel broadcast chal raha hai. Khatam hone ke baad "
+                "normal broadcast bhejo.")
+            return
         status = await message.reply("📢 Bhej raha hoon sab jagah...")
         ok, fail, fails = await send_copy_to_all(message)
         text = (f"📢 **Broadcast ho gaya!**\n✅ {ok} jagah gaya • ❌ {fail} fail\n"
