@@ -1,4 +1,6 @@
-# VILLAN PUBLIC BOT public-v10 (per-user login, no session env)
+# VILLAN PUBLIC BOT public-v11 (per-user login, no session env)
+# public-v11: Add Channel automate — login account ke apne public
+# channel ki list apne aap, select par bot add, Make Admin se admin.
 # Public user name + base username de -> bot 10 public channel banaye.
 # Koi bhi apna channel/group add kar sake. Owner main ID se sab connected
 # group/channel par message, pin button se single text pin, aur daily
@@ -36,7 +38,7 @@ logger = logging.getLogger("VILLAN_PUBLIC_BOT")
 logging.getLogger("pyrogram.session.session").setLevel(logging.ERROR)
 logging.getLogger("pyrogram.connection.connection").setLevel(logging.WARNING)
 
-VERSION = "public-v10"  # public-v10: ek Broadcast button se channel videos bhi
+VERSION = "public-v11"  # public-v11: Add Channel pura automate
 def _env_int(name, default=0):
     try:
         return int(os.environ.get(name, "") or default)
@@ -70,6 +72,9 @@ USER_CLIENTS = {}   # uid -> logged-in Client
 LOGIN_TEMPS = {}    # uid -> {client, phone, phone_code_hash}
 LIVE = {"task": None, "process": None, "started_at": None, "videos": 0, "stopping": False}
 CHANNEL_BROADCAST = {"running": False}  # public-v10: ek time par ek channel broadcast
+ADD_CHANNEL_CACHE = {}  # public-v11: uid -> apne public channels ki list
+ADD_AFTER_LOGIN = set()  # public-v11: login ke baad seedha channel list dikhao
+ADD_ALL_RUNNING = set()  # public-v11: "Sab Add + Admin" dobara na chale
 
 # ---------------- DB ----------------
 _db_lock = asyncio.Lock()
@@ -423,7 +428,7 @@ async def create_public_chat(client, kind, base, number, title=None, used=None):
 def start_keyboard(uid):
     rows = [
         [InlineKeyboardButton("📢 10 Channel Banao", callback_data="create")],
-        [InlineKeyboardButton("➕ Add My Channel/Group", callback_data="add"),
+        [InlineKeyboardButton("➕ Add My Channel", callback_data="add"),  # public-v11
          InlineKeyboardButton("📋 My Chats", callback_data="mychats")],
     ]
     if is_owner(uid):
@@ -448,8 +453,10 @@ HELP_TEXT = (
     "📢 **10 Channel Banao** — bot pehle channel ka name puchega (10 ke 10 "
     "ka same name), phir base username puchega. Usi se milte-julte alag-alag "
     "username par 10 public channel ban jayenge, tum full admin hoge.\n"
-    "➕ **Add My Channel/Group** — pehle bot ko apne channel/group me "
-    "admin banao, phir uska @username bhejo, wo bot se connect ho jayega.\n"
+    "➕ **Add My Channel** — login ke baad tumhare apne public channel "
+    "ki list apne aap aayegi. Channel select karo, bot add ho jayega, "
+    "phir **Make Admin** dabao, bas connect ho gaya. Sab ek saath karna "
+    "ho to **Sab Add + Admin Karo** dabao.\n"
     "📋 **My Chats** — tumhare banaye/add kiye channel-group ki list.\n"
     "🔐 **Login** — 10 channel banane ke liye pehle apne account se login "
     "karna hoga, channel tumhare hi account se banenge, tum hi owner hoge."
@@ -649,6 +656,391 @@ async def do_add(client, message, uid):
     link = f"https://t.me/{chat.username}" if chat.username else str(chat.id)
     await message.reply(f"✅ **Connect ho gaya!**\n{chat.title}\n🔗 {link}\n\n"
                         f"Ab ye bot se connected hai.")
+
+
+# ---------------- public-v11: Add Channel automate ----------------
+# Add Channel dabate hi login account ke apne PUBLIC channel ki list
+# apne aap aati hai (sirf public channel, group/private nahi).
+# Select karne par bot channel me add hota hai, Make Admin dabane par
+# bot admin (Post + Pin) ban jata hai aur channel connect ho jata hai.
+# Ye sab user ke login wale account se hota hai.
+ADD_PAGE_SIZE = 8
+
+
+def _status_name(member):
+    return str(getattr(getattr(member, "status", None), "value",
+                       getattr(member, "status", ""))).lower()
+
+
+async def _my_role_ok(user_client, chat):
+    """User is channel ka owner/admin hai kya (bot ko add/admin sirf
+    wahi bana sakta hai). Admin ho to add-admin permission bhi chahiye."""
+    if getattr(chat, "is_creator", None):
+        return True
+    is_admin = getattr(chat, "is_admin", None)
+    is_creator = getattr(chat, "is_creator", None)
+    if is_admin is False and is_creator is False:
+        return False  # pakka owner/admin nahi, faltu call mat karo
+    try:
+        member = await user_client.get_chat_member(chat.id, "me")
+    except Exception:
+        return False
+    status = _status_name(member)
+    if status in ("creator", "owner"):
+        return True
+    if status != "administrator":
+        return False
+    priv = getattr(member, "privileges", None)
+    if priv is None:
+        return True
+    return bool(getattr(priv, "can_promote_members", False))
+
+
+async def _bot_is_admin(chat_id):
+    try:
+        member = await bot.get_chat_member(chat_id, BOT_ID)
+        return _status_name(member) in ("administrator", "creator", "owner")
+    except Exception:
+        return False
+
+
+async def fetch_my_public_channels(uid):
+    """Login account ke dialogs se sirf apne public channel nikalo.
+    Login/session na ho to None."""
+    user_client = await get_user_client(uid)
+    if user_client is None:
+        return None
+    candidates = []
+    async for dialog in user_client.get_dialogs():
+        chat = getattr(dialog, "chat", None)
+        if chat is None or not getattr(chat, "id", None):
+            continue
+        ctype = str(getattr(getattr(chat, "type", None), "value",
+                            getattr(chat, "type", ""))).lower()
+        if ctype != "channel":
+            continue  # sirf public channel, group nahi
+        username = getattr(chat, "username", None)
+        if not username:
+            continue  # private channel nahi
+        if chat.id in (UPDATES_CHANNEL_ID, BACKUP_CHAT_ID):
+            continue
+        candidates.append(chat)
+    sem = asyncio.Semaphore(10)
+
+    async def check(chat):
+        async with sem:
+            if not await _my_role_ok(user_client, chat):
+                return None
+            return {"chat_id": int(chat.id), "title": chat.title or "",
+                    "username": chat.username or "",
+                    "connected": False, "bot_admin": False}
+
+    results = await asyncio.gather(*(check(c) for c in candidates),
+                                   return_exceptions=True)
+    items = [r for r in results if isinstance(r, dict)]
+    connected_ids = {int(c["chat_id"]) for c in chats_all()}
+    for item in items:
+        if item["chat_id"] in connected_ids:
+            item["connected"] = True
+            item["bot_admin"] = await _bot_is_admin(item["chat_id"])
+    # Jo baki hai wo pehle, tick wala (connected + bot admin) baad me
+    items.sort(key=lambda x: (x["connected"] and x["bot_admin"],
+                              x["title"].lower()))
+    ADD_CHANNEL_CACHE[int(uid)] = items
+    return items
+
+
+def _add_list_text_kb(uid, page):
+    items = ADD_CHANNEL_CACHE.get(int(uid), [])
+    total_pages = max(1, (len(items) + ADD_PAGE_SIZE - 1) // ADD_PAGE_SIZE)
+    page = max(0, min(page, total_pages - 1))
+    pending = [i for i in items if not (i["connected"] and i["bot_admin"])]
+    done = len(items) - len(pending)
+    text = (f"➕ **Apne Public Channel** ({len(items)})\n"
+            f"✅ Connect ho gaye: {done} • ⏳ Baki: {len(pending)}\n\n"
+            f"Channel select karo, bot add ho jayega. Phir **Make Admin** "
+            f"dabana hai, bas connect ho jayega.")
+    rows = []
+    if pending:
+        rows.append([InlineKeyboardButton(
+            f"🚀 Sab Add + Admin Karo ({len(pending)})",
+            callback_data="addall")])
+    for item in items[page * ADD_PAGE_SIZE:(page + 1) * ADD_PAGE_SIZE]:
+        tick = "✅" if (item["connected"] and item["bot_admin"]) else "📢"
+        label = f"{tick} {item['title']} (@{item['username']})"[:60]
+        rows.append([InlineKeyboardButton(
+            label, callback_data=f"addch:{item['chat_id']}")])
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton("⬅️ Pichle",
+                                        callback_data=f"addpage:{page - 1}"))
+    if total_pages > 1:
+        nav.append(InlineKeyboardButton(f"{page + 1}/{total_pages}",
+                                        callback_data="addnoop"))
+    if page < total_pages - 1:
+        nav.append(InlineKeyboardButton("Agale ➡️",
+                                        callback_data=f"addpage:{page + 1}"))
+    if nav:
+        rows.append(nav)
+    rows.append([InlineKeyboardButton("🔄 List Refresh Karo",
+                                      callback_data="addrefresh"),
+                 InlineKeyboardButton("✍️ @username se Add Karo",
+                                      callback_data="addmanual")])
+    return text, InlineKeyboardMarkup(rows)
+
+
+async def _safe_edit(message, text, reply_markup=None):
+    try:
+        await message.edit(text, reply_markup=reply_markup)
+        return message
+    except Exception:
+        return await message.reply(text, reply_markup=reply_markup)
+
+
+async def show_add_channels(message, uid, page=0, refetch=True):
+    """Add Channel ki list dikhao. Login na ho to pehle login bolo."""
+    if not has_login(uid):
+        ADD_AFTER_LOGIN.add(int(uid))
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("🔐 Login Karo", callback_data="login")],
+            [InlineKeyboardButton("✍️ @username se Add Karo",
+                                  callback_data="addmanual")]])
+        await message.reply(
+            "🔐 Pehle **login** karo. Login ke baad tumhare apne public "
+            "channel ki list apne aap aa jayegi, select karke bot ko "
+            "add + admin kar sakoge.", reply_markup=kb)
+        return
+    if refetch or int(uid) not in ADD_CHANNEL_CACHE:
+        status = await message.reply(
+            "⏳ Tumhare public channel dhoondh raha hoon...")
+        items = await fetch_my_public_channels(uid)
+        if items is None:
+            ADD_AFTER_LOGIN.add(int(uid))
+            kb = InlineKeyboardMarkup([
+                [InlineKeyboardButton("🔐 Login Karo", callback_data="login")],
+                [InlineKeyboardButton("✍️ @username se Add Karo",
+                                      callback_data="addmanual")]])
+            await _safe_edit(
+                status,
+                "🔐 Login session khatam ho gayi hai. Dobara **login** "
+                "karo, phir channel list apne aap aa jayegi.",
+                reply_markup=kb)
+            return
+        if not items:
+            kb = InlineKeyboardMarkup([
+                [InlineKeyboardButton("🔄 Dobara Dekho",
+                                      callback_data="addrefresh")],
+                [InlineKeyboardButton("✍️ @username se Add Karo",
+                                      callback_data="addmanual")]])
+            await _safe_edit(
+                status,
+                "❌ Tumhara koi **public channel** nahi mila jisme tum "
+                "owner/admin ho.\n\nChannel public hona chahiye "
+                "(@username wala) aur tum uske owner/admin hone chahiye.",
+                reply_markup=kb)
+            return
+        text, kb = _add_list_text_kb(uid, page)
+        await _safe_edit(status, text, reply_markup=kb)
+        return
+    if int(uid) not in ADD_CHANNEL_CACHE:
+        await show_add_channels(message, uid, page=page, refetch=True)
+        return
+    text, kb = _add_list_text_kb(uid, page)
+    await _safe_edit(message, text, reply_markup=kb)
+
+
+async def _verify_my_channel(uid, chat_id):
+    """Select kiya channel sach me user ka public channel hai kya.
+    Returns (user_client, chat) ya (None, error_text)."""
+    user_client = await get_user_client(uid)
+    if user_client is None:
+        return None, "🔐 Login session khatam ho gayi hai. Dobara login karo."
+    try:
+        chat = await user_client.get_chat(chat_id)
+    except Exception as e:
+        return None, f"❌ Channel nahi mila: {e}"
+    ctype = str(getattr(getattr(chat, "type", None), "value",
+                        getattr(chat, "type", ""))).lower()
+    if ctype != "channel" or not getattr(chat, "username", None):
+        return None, "❌ Ye public channel nahi hai."
+    if not await _my_role_ok(user_client, chat):
+        return None, ("❌ Tum is channel ke owner/admin nahi ho, isliye "
+                      "bot ko add/admin nahi kar sakte.")
+    return user_client, chat
+
+
+def _mark_connected(uid, chat_id):
+    for item in ADD_CHANNEL_CACHE.get(int(uid), []):
+        if item["chat_id"] == int(chat_id):
+            item["connected"] = True
+            item["bot_admin"] = True
+
+
+async def _connect_channel(uid, chat, creator_username=""):
+    chat_save(chat.id, chat.title or "", chat.username or "", "channel",
+              "added", uid, creator_username or "")
+    schedule_backup()
+    _mark_connected(uid, chat.id)
+
+
+async def select_add_channel(message, uid, chat_id, creator_username=""):
+    """Channel select hua: bot ko channel me add karo, phir Make Admin
+    button do."""
+    for item in ADD_CHANNEL_CACHE.get(int(uid), []):
+        if item["chat_id"] == int(chat_id) and item["connected"] \
+                and item["bot_admin"]:
+            await message.reply(
+                f"✅ **{item['title']}** pehle se connected hai, bot admin "
+                f"bhi hai. Kuch karna nahi hai.")
+            return
+    status = await message.reply("⏳ Bot ko channel me add kar raha hoon...")
+    user_client, chat_or_err = await _verify_my_channel(uid, chat_id)
+    if user_client is None:
+        await _safe_edit(status, chat_or_err)
+        return
+    chat = chat_or_err
+    if await _bot_is_admin(chat.id):
+        await _connect_channel(uid, chat, creator_username)
+        await _safe_edit(
+            status,
+            f"✅ **Connect ho gaya!**\n📢 {chat.title}\n"
+            f"🔗 https://t.me/{chat.username}\nBot pehle se admin tha.")
+        return
+    added = False
+    bot_ref = f"@{BOT_USERNAME}" if BOT_USERNAME else BOT_ID
+    try:
+        await flood_retry(lambda: user_client.add_chat_members(
+            chat.id, bot_ref))
+        added = True
+    except Exception:
+        try:
+            peer = await user_client.resolve_peer(bot_ref)
+            chan = await user_client.resolve_peer(chat.id)
+            await user_client.invoke(raw.functions.channels.InviteToChannel(
+                channel=chan, users=[peer]))
+            added = True
+        except Exception:
+            added = False
+    kb = InlineKeyboardMarkup([[
+        InlineKeyboardButton("👑 Make Admin", callback_data=f"makeadmin:{chat.id}")]])
+    if added:
+        text = (f"✅ Bot **{chat.title}** me add ho gaya.\n\n"
+                f"Ab **Make Admin** dabao, bot admin (Post + Pin) ban "
+                f"jayega aur channel connect ho jayega.")
+    else:
+        text = (f"📢 **{chat.title}** select ho gaya.\n\n"
+                f"Ab **Make Admin** dabao, bot seedha admin (Post + Pin) "
+                f"ban jayega aur channel connect ho jayega.")
+    await _safe_edit(status, text, reply_markup=kb)
+
+
+async def make_bot_admin(message, uid, chat_id, creator_username=""):
+    """Make Admin daba: login account se bot ko admin banao, connect karo."""
+    status = await message.reply("⏳ Bot ko admin bana raha hoon...")
+    user_client, chat_or_err = await _verify_my_channel(uid, chat_id)
+    if user_client is None:
+        await _safe_edit(status, chat_or_err)
+        return
+    chat = chat_or_err
+    err = ""
+    if not await _bot_is_admin(chat.id):
+        try:
+            err = await flood_retry(lambda: make_admin(
+                user_client, chat.id, BOT_ID, bot_privileges()))
+        except Exception as e:
+            err = str(e)
+    if err or not await _bot_is_admin(chat.id):
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("👑 Make Admin Dobara Try Karo",
+                                  callback_data=f"makeadmin:{chat.id}")],
+            [InlineKeyboardButton("✍️ @username se Add Karo",
+                                  callback_data="addmanual")]])
+        await _safe_edit(
+            status,
+            f"❌ Bot admin nahi ban paya: {err or 'permission nahi mili'}\n\n"
+            f"Channel me tum owner/admin ho aur **Add New Admins** "
+            f"permission ON hai, ye check karo. Ya channel settings se "
+            f"bot ko khud admin (Post + Pin ON) banakar @username bhej do.",
+            reply_markup=kb)
+        return
+    await _connect_channel(uid, chat, creator_username)
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("➕ Aur Channel Add Karo",
+                              callback_data="addrefresh")],
+        [InlineKeyboardButton("📋 My Chats", callback_data="mychats")]])
+    await _safe_edit(
+        status,
+        f"✅ **Connect ho gaya!**\n📢 {chat.title}\n"
+        f"🔗 https://t.me/{chat.username}\n"
+        f"Bot admin ban gaya hai (Post + Pin).",
+        reply_markup=kb)
+
+
+async def add_all_channels(message, uid, creator_username=""):
+    """Sab Add + Admin Karo: baki saare channel ek-ek karke add + admin."""
+    uid = int(uid)
+    if uid in ADD_ALL_RUNNING:
+        await message.reply("⏳ Sab Add + Admin pehle se chal raha hai.")
+        return
+    items = ADD_CHANNEL_CACHE.get(uid)
+    if items is None:
+        status = await message.reply(
+            "⏳ Tumhare public channel dhoondh raha hoon...")
+        items = await fetch_my_public_channels(uid)
+        if items is None:
+            await _safe_edit(status, "🔐 Pehle login karo, phir try karo.")
+            return
+    pending = [i for i in items
+               if not (i["connected"] and i["bot_admin"])]
+    if not pending:
+        await message.reply("✅ Saare channel pehle se connected hain.")
+        return
+    user_client = await get_user_client(uid)
+    if user_client is None:
+        await message.reply("🔐 Pehle login karo, phir try karo.")
+        return
+    ADD_ALL_RUNNING.add(uid)
+    status = await message.reply(
+        f"🚀 **Sab Add + Admin chal raha hai** ({len(pending)} channel)...")
+    ok, fail, fails = 0, 0, []
+    last_edit = 0.0
+    try:
+        for idx, item in enumerate(pending, 1):
+            err = ""
+            try:
+                if not await _bot_is_admin(item["chat_id"]):
+                    err = await flood_retry(lambda it=item: make_admin(
+                        user_client, it["chat_id"], BOT_ID,
+                        bot_privileges()))
+                if err or not await _bot_is_admin(item["chat_id"]):
+                    raise RuntimeError(err or "bot admin nahi bana")
+                chat = await user_client.get_chat(item["chat_id"])
+                await _connect_channel(uid, chat, creator_username)
+                ok += 1
+            except Exception as e:
+                fail += 1
+                fails.append(f"{item['title']} (@{item['username']}): "
+                             f"{str(e)[:80]}")
+            if idx == len(pending) or time.time() - last_edit > 5:
+                last_edit = time.time()
+                await _safe_edit(
+                    status,
+                    f"🚀 **Sab Add + Admin chal raha hai**\n"
+                    f"✅ Ho gaya: {ok} • ❌ Fail: {fail} • "
+                    f"⏳ Baki: {len(pending) - idx}")
+            await asyncio.sleep(0.7)
+    finally:
+        ADD_ALL_RUNNING.discard(uid)
+    text = (f"🚀 **Sab Add + Admin ho gaya!**\n"
+            f"✅ Connect: {ok} • ❌ Fail: {fail}")
+    if fails:
+        text += "\n\nFail wale:\n" + "\n".join(
+            f"• {f}" for f in fails[:10])
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("➕ Channel List Dekho",
+                              callback_data="addrefresh")],
+        [InlineKeyboardButton("📋 My Chats", callback_data="mychats")]])
+    await _safe_edit(status, text, reply_markup=kb)
 
 
 # ---------------- payload (text/media + formatting) ----------------
@@ -1561,6 +1953,10 @@ async def finish_login(message, uid, client):
         f"✅ **Login ho gaya!** @{me.username or me.first_name}\n"
         f"Ab **📢 10 Channel Banao** dabao, channel tumhare hi account se banenge.",
         reply_markup=start_keyboard(uid))
+    # public-v11: Add Channel se login karaya tha to seedha list dikhao
+    if int(uid) in ADD_AFTER_LOGIN:
+        ADD_AFTER_LOGIN.discard(int(uid))
+        await show_add_channels(message, uid)
 
 
 async def do_login_otp(message, uid):
@@ -1613,12 +2009,23 @@ async def do_logout(message, uid):
 # ---------------- handlers ----------------
 @bot.on_message(filters.command("start") & filters.private)
 async def start_handler(client, message):
-    STATES.pop(message.from_user.id, None)
+    uid = message.from_user.id
+    STATES.pop(uid, None)
+    # public-v11: Owner Panel/Broadcast sirf OWNER_ID wale ko dikhta hai.
+    # Match na ho to console me saaf log, taaki env galti pakdi jaye.
+    if is_owner(uid):
+        print(f"👑 OWNER CHECK: uid={uid} OWNER_ID se match ho gaya, "
+              f"Broadcast/Owner Panel dikhega.", flush=True)
+    else:
+        print(f"👤 OWNER CHECK: uid={uid} OWNER_ID se match NAHI hua, "
+              f"isliye Broadcast/Owner Panel nahi dikhega. Agar tum hi "
+              f"owner ho to Koyeb env OWNER_ID me yahi uid ({uid}) dalo "
+              f"aur redeploy karo.", flush=True)
     await message.reply(
         "👋 **VILLAN PUBLIC BOT**\n\n"
-        "🚀 Ek command me apna public channel + group banao\n"
-        "➕ Ya apna channel/group bot se connect karo",
-        reply_markup=start_keyboard(message.from_user.id))
+        "📢 Ek naam se apne 10 public channel banao\n"
+        "➕ Ya apne public channel bot se connect karo",
+        reply_markup=start_keyboard(uid))
 
 
 @bot.on_message(filters.command("help") & filters.private)
@@ -1650,9 +2057,8 @@ async def create_cmd(client, message):
 
 @bot.on_message(filters.command(["add", "addchannel"]) & filters.private)
 async def add_cmd(client, message):
-    STATES[message.from_user.id] = "add"
-    await message.reply("➕ Pehle bot ko apne channel/group me **admin** banao "
-                        "(Post + Pin ON), phir uska **@username** bhejo.")
+    # public-v11: /add par bhi apne public channel ki list apne aap
+    await show_add_channels(message, message.from_user.id)
 
 
 @bot.on_message(filters.command(["mychats", "mychannels"]) & filters.private)
@@ -1768,9 +2174,28 @@ async def callbacks(client, query):
     elif data == "create":
         await ask_create(msg, uid)
     elif data == "add":
+        # public-v11: apne public channel ki list apne aap
+        await show_add_channels(msg, uid)
+    elif data == "addmanual":
+        # public-v11: purana @username wala tareeka backup ke liye
         STATES[uid] = "add"
         await msg.reply("➕ Pehle bot ko apne channel/group me **admin** banao "
                         "(Post + Pin ON), phir uska **@username** bhejo.")
+    elif data == "addrefresh":
+        await show_add_channels(msg, uid)
+    elif data == "addnoop":
+        pass
+    elif data.startswith("addpage:"):
+        await show_add_channels(msg, uid, page=int(data.split(":", 1)[1]),
+                                refetch=False)
+    elif data.startswith("addch:"):
+        await select_add_channel(msg, uid, int(data.split(":", 1)[1]),
+                                 query.from_user.username or "")
+    elif data.startswith("makeadmin:"):
+        await make_bot_admin(msg, uid, int(data.split(":", 1)[1]),
+                             query.from_user.username or "")
+    elif data == "addall":
+        await add_all_channels(msg, uid, query.from_user.username or "")
     elif data == "mychats":
         await show_mychats(msg, uid)
     elif data.startswith("delcr:") or data.startswith("delcryes:"):
@@ -2080,7 +2505,7 @@ async def main():
             BotCommand("login", "Apne account se login karo"),
             BotCommand("logout", "Logout karo"),
             BotCommand("create", "10 public channel banao"),
-            BotCommand("add", "Apna channel/group connect karo"),
+            BotCommand("add", "Apne public channel auto connect karo"),  # public-v11
             BotCommand("mychats", "Mere connected chats"),
             BotCommand("help", "Help"),
             BotCommand("cancel", "Cancel"),
@@ -2102,6 +2527,10 @@ async def main():
     asyncio.create_task(copyright_scheduler())
     print(f"👉 VERSION: {VERSION} | Bot: @{BOT_USERNAME} | "
           f"Create: 10 channel, har user apne login se banayega", flush=True)
+    # public-v11: OWNER_ID env set hai ya nahi, console me saaf dikhe
+    print(f"👑 OWNER_ID env: {'set hai' if OWNER_ID else 'SET NAHI HAI'} "
+          f"| Broadcast/Owner Panel sirf OWNER_ID wale account ko dikhega.",
+          flush=True)
     await idle()
     for client in list(USER_CLIENTS.values()):
         try:
