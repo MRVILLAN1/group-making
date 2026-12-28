@@ -41,7 +41,7 @@ logger = logging.getLogger("VILLAN_PUBLIC_BOT")
 logging.getLogger("pyrogram.session.session").setLevel(logging.ERROR)
 logging.getLogger("pyrogram.connection.connection").setLevel(logging.WARNING)
 
-VERSION = "public-v15"  # public-v14: create progress/countdown + connected chats permanent
+VERSION = "public-v16"  # public-v14: create progress/countdown + connected chats permanent
 def _env_int(name, default=0):
     try:
         return int(os.environ.get(name, "") or default)
@@ -2051,8 +2051,16 @@ async def backup_db():
             with dst:
                 src.backup(dst)
             dst.close(); src.close()
-            await bot.send_document(BACKUP_CHAT_ID, snap,
-                                    caption="GROUP_MAKING_DB_BACKUP")
+            sent = await bot.send_document(BACKUP_CHAT_ID, snap,
+                                           caption="GROUP_MAKING_DB_BACKUP")
+            # public-v16: bot history nahi padh sakta (BOT_METHOD_INVALID),
+            # isliye latest backup pin karo — redeploy par pinned milega.
+            try:
+                await bot.pin_chat_message(BACKUP_CHAT_ID, sent.id,
+                                           disable_notification=True)
+            except Exception as e:
+                logger.warning("backup pin fail (bot ko backup chat me "
+                               "admin + pin permission do): %s", e)
         except Exception as e:
             logger.warning("db backup fail: %s", e)
         finally:
@@ -2079,12 +2087,14 @@ async def restore_db():
         return
     tmp = DB_FILE + ".restore-tmp"
     try:
-        async for msg in bot.get_chat_history(BACKUP_CHAT_ID, limit=50):
-            if msg.document and (msg.caption or "") == "GROUP_MAKING_DB_BACKUP":
-                await bot.download_media(msg, file_name=tmp)
-                break
-        else:
+        chat = await bot.get_chat(BACKUP_CHAT_ID)
+        msg = getattr(chat, "pinned_message", None)
+        if not msg or not msg.document or (msg.caption or "") != "GROUP_MAKING_DB_BACKUP":
+            print("⚠️ Backup chat me pinned backup nahi mila. Bot ko wahan "
+                  "admin + pin permission do, phir ek baar My Chats kholo.",
+                  flush=True)
             return
+        await bot.download_media(msg, file_name=tmp)
         db_init()
         old = sqlite3.connect(tmp); old.row_factory = sqlite3.Row
         conn = _db()
@@ -2873,8 +2883,11 @@ async def state_handler(client, message):
     uid = message.from_user.id
     mode = STATES.get(uid)
     if not mode:
-        await message.reply("👇 Neeche button se kaam chuno.",
-                            reply_markup=start_keyboard(uid))
+        try:
+            await message.reply("👇 Neeche button se kaam chuno.",
+                                reply_markup=start_keyboard(uid))
+        except Exception:
+            pass  # user ne bot block kiya ho to chup raho
         return
     if mode == "login_phone":
         await do_login_phone(message, uid)
