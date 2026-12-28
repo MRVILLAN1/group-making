@@ -41,7 +41,7 @@ logger = logging.getLogger("VILLAN_PUBLIC_BOT")
 logging.getLogger("pyrogram.session.session").setLevel(logging.ERROR)
 logging.getLogger("pyrogram.connection.connection").setLevel(logging.WARNING)
 
-VERSION = "public-v16"  # public-v14: create progress/countdown + connected chats permanent
+VERSION = "public-v17"  # public-v14: create progress/countdown + connected chats permanent
 def _env_int(name, default=0):
     try:
         return int(os.environ.get(name, "") or default)
@@ -2660,21 +2660,24 @@ async def owner_cmds(client, message):
 
 
 async def ask_broadcast(message, uid):
-    STATES[uid] = "broadcast"
-    kb = InlineKeyboardMarkup([[InlineKeyboardButton("❌ Done / Band karo",
-                                                      callback_data="done_mode")]])
-    # public-v10: Broadcast button ek hi hai; link = channel videos,
-    # normal message = purana ek-message broadcast.
-    await message.reply("📢 **Broadcast mode ON**\n"
-                        "1️⃣ **Public group/channel ka link** bhejoge to link "
-                        "nahi, uske **andar ka saara content** sare connected "
-                        "group + channel me forward hoga. Bot source aur sab "
-                        "destination me **add + admin** hona chahiye.\n"
-                        "2️⃣ **Normal message** (text / photo / video / PDF) "
-                        "bhejoge to wahi ek message sare connected group + "
-                        "channel me jayega.\n"
-                        "Khatam ho to Done dabao.",
-                        reply_markup=kb)
+    # public-v17: pehle poochho link wala kaam hai ya text wala,
+    # taaki link galti se text ban kar sab jagah na chala jaye.
+    STATES.pop(uid, None)
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("🔗 Link dunga — andar ka content forward karo",
+                              callback_data="broadcast_link")],
+        [InlineKeyboardButton("✍️ Text / Message dunga — wahi bhejo",
+                              callback_data="broadcast_text")],
+        [InlineKeyboardButton("❌ Done / Band karo", callback_data="done_mode")],
+    ])
+    await message.reply(
+        "📢 **Broadcast — kya karna hai?**\n\n"
+        "🔗 **Link dunga** — public group/channel ka link doge, bot "
+        "link nahi, uske **andar ka saara content** sab connected me "
+        "forward karega.\n\n"
+        "✍️ **Text / Message dunga** — jo text/photo/video/PDF doge, "
+        "wahi ek message sab connected me jayega.\n\n"
+        "Ek select karo 👇", reply_markup=kb)
 
 
 async def ask_pin(message, uid):
@@ -2824,6 +2827,25 @@ async def callbacks(client, query):
     elif data == "done_mode":
         STATES.pop(uid, None)
         await msg.reply("✅ Mode band ho gaya.", reply_markup=start_keyboard(uid))
+    elif data in ("broadcast_link", "broadcast_text"):
+        if not is_owner(uid):
+            await msg.reply("❌ Ye sirf owner ke liye hai.")
+            return
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton(
+            "❌ Done / Band karo", callback_data="done_mode")]])
+        if data == "broadcast_link":
+            STATES[uid] = "broadcast_link"
+            await msg.reply(
+                "🔗 **Link mode ON**\nPublic group/channel ka **link bhejo**, "
+                "jaise `https://t.me/groupname`\nLink sab jagah nahi jayega — "
+                "uske **andar ka content** sab connected me forward hoga.\n"
+                "Bot source me **add + admin** hona chahiye.",
+                reply_markup=kb)
+        else:
+            STATES[uid] = "broadcast_text"
+            await msg.reply(
+                "✍️ **Text/Message mode ON**\nJo text/photo/video/PDF bhejoge, "
+                "wahi sab connected me jayega.", reply_markup=kb)
     elif data in ("broadcast", "pin", "daily_set", "daily_off", "panel",
                   "list_all", "copyright_check", "remove_copyright",
                   "live_start", "live_stop"):
@@ -3020,11 +3042,19 @@ async def state_handler(client, message):
         await message.reply("✅ **Daily broadcast set ho gaya!**\n"
                             "Roz subah 9, dopahar 2 aur raat 7 baje sare "
                             "channels me yahi message automatic jayega.")
-    elif mode == "broadcast" and is_owner(uid):
+    elif mode in ("broadcast", "broadcast_link", "broadcast_text") and is_owner(uid):
         # public-v10: akela public channel link aaye to channel broadcast;
         # baaki har message par purana broadcast hi chalega.
         source_ref = parse_public_channel_link(message)
-        if not source_ref and looks_like_telegram_link(message):
+        if mode == "broadcast_link" and not source_ref:
+            await message.reply(
+                "❌ Link mode me sirf public group/channel ka **link** "
+                "bhejo, jaise `https://t.me/groupname`\n"
+                "Text sab jagah **nahi** bheja gaya.")
+            return
+        if mode == "broadcast_text":
+            source_ref = None  # text select kiya hai, link bhi text jayega
+        if not source_ref and mode != "broadcast_text" and looks_like_telegram_link(message):
             await message.reply(
                 "❌ Ye public group/channel ka link nahi lag raha "
                 "(invite/private link hoga). **Link aage forward nahi "
