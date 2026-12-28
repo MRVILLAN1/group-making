@@ -41,7 +41,7 @@ logger = logging.getLogger("VILLAN_PUBLIC_BOT")
 logging.getLogger("pyrogram.session.session").setLevel(logging.ERROR)
 logging.getLogger("pyrogram.connection.connection").setLevel(logging.WARNING)
 
-VERSION = "public-v17"  # public-v14: create progress/countdown + connected chats permanent
+VERSION = "public-v18"  # public-v14: create progress/countdown + connected chats permanent
 def _env_int(name, default=0):
     try:
         return int(os.environ.get(name, "") or default)
@@ -1355,7 +1355,10 @@ def parse_public_channel_link(message):
     """Public group/channel ka link/@username pehchano.
     Query, message-id, topic-id wala link bhi chalega. Invite/private
     link (t.me/+..., t.me/c/...) public source nahi hai."""
-    if not message.text or message.media:
+    if not message.text:
+        return None
+    media = getattr(message, "media", None)
+    if media and "web_page" not in str(media).lower():
         return None
     text = message.text.strip()
     m = re.search(
@@ -1372,7 +1375,7 @@ def parse_public_channel_link(message):
 
 
 def looks_like_telegram_link(message):
-    if not message.text or message.media:
+    if not message.text:
         return False
     return bool(re.search(r"(?:t\.me|telegram\.me)/", message.text,
                           flags=re.IGNORECASE))
