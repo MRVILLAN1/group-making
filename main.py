@@ -41,7 +41,7 @@ logger = logging.getLogger("VILLAN_PUBLIC_BOT")
 logging.getLogger("pyrogram.session.session").setLevel(logging.ERROR)
 logging.getLogger("pyrogram.connection.connection").setLevel(logging.WARNING)
 
-VERSION = "public-v14"  # public-v14: create progress/countdown + connected chats permanent
+VERSION = "public-v15"  # public-v14: create progress/countdown + connected chats permanent
 def _env_int(name, default=0):
     try:
         return int(os.environ.get(name, "") or default)
@@ -382,7 +382,7 @@ async def _sleep_countdown(seconds, on_tick=None):
                 await on_tick(remaining)
             except Exception:
                 pass
-        step = min(10, remaining)  # public-v14: waiting time har 10 sec fresh
+        step = min(5, remaining)  # public-v15: waiting time har 5 sec fresh (owner ki pasand)
         await asyncio.sleep(step)
         remaining -= step
 
