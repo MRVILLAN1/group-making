@@ -41,7 +41,7 @@ logger = logging.getLogger("VILLAN_PUBLIC_BOT")
 logging.getLogger("pyrogram.session.session").setLevel(logging.ERROR)
 logging.getLogger("pyrogram.connection.connection").setLevel(logging.WARNING)
 
-VERSION = "public-v20"  # public-v14: create progress/countdown + connected chats permanent
+VERSION = "public-v21"  # public-v14: create progress/countdown + connected chats permanent
 def _env_int(name, default=0):
     try:
         return int(os.environ.get(name, "") or default)
@@ -2087,6 +2087,8 @@ async def backup_db():
             try:
                 await bot.pin_chat_message(BACKUP_CHAT_ID, sent.id,
                                            disable_notification=True)
+                print("📌 Backup pin ho gaya (login + connected save).",
+                      flush=True)
             except Exception as e:
                 logger.warning("backup pin fail (bot ko backup chat me "
                                "admin + pin permission do): %s", e)
@@ -2123,7 +2125,13 @@ async def restore_db():
                   "admin + pin permission do, phir ek baar My Chats kholo.",
                   flush=True)
             return
-        await bot.download_media(msg, file_name=tmp)
+        downloaded = await bot.download_media(msg, file_name=tmp)
+        # public-v21: download asal me jahan gaya, wahi file padho
+        if downloaded and os.path.exists(str(downloaded)):
+            tmp = str(downloaded)
+        if not os.path.exists(tmp) or os.path.getsize(tmp) == 0:
+            print("⚠️ Backup file download nahi hui.", flush=True)
+            return
         db_init()
         old = sqlite3.connect(tmp); old.row_factory = sqlite3.Row
         old_tables = {r[0] for r in old.execute(
@@ -2161,7 +2169,12 @@ async def restore_db():
                     [row[c] for c in cols])
         conn.commit(); conn.close(); old.close()
         logger.info("DB backup merge restore ho gaya")
-        print(f"♻️ Connected chats restore: {len(chats_all())}", flush=True)
+        conn = _db()
+        n_login = conn.execute(
+            "SELECT COUNT(*) FROM user_sessions").fetchone()[0]
+        conn.close()
+        print(f"♻️ Login restore: {n_login}, "
+              f"Connected restore: {len(chats_all())}", flush=True)
     except Exception as e:
         logger.warning("db restore fail: %s", e)
     finally:
