@@ -41,7 +41,7 @@ logger = logging.getLogger("VILLAN_PUBLIC_BOT")
 logging.getLogger("pyrogram.session.session").setLevel(logging.ERROR)
 logging.getLogger("pyrogram.connection.connection").setLevel(logging.WARNING)
 
-VERSION = "public-v12"  # public-v12: 3-min gap create + source forward/pin
+VERSION = "public-v13"  # public-v13: public group/channel content broadcast + one-click remove
 def _env_int(name, default=0):
     try:
         return int(os.environ.get(name, "") or default)
@@ -1333,14 +1333,16 @@ async def send_text_pin_all(text, entities=None):
 
 # ---------------- public-v10: ek Broadcast button, channel videos ----------------
 def parse_public_channel_link(message):
-    """Sirf akela public channel link/@username mile to username do.
-    Normal broadcast text ke beech wala link channel broadcast nahi banega."""
+    """Public group/channel ka link/@username pehchano.
+    Query, message-id, topic-id wala link bhi chalega. Invite/private
+    link (t.me/+..., t.me/c/...) public source nahi hai."""
     if not message.text or message.media:
         return None
     text = message.text.strip()
-    m = re.fullmatch(
-        r"(?:https?://)?(?:t\.me|telegram\.me)/"
-        r"([A-Za-z][A-Za-z0-9_]{4,31})(?:/\d+)?/?",
+    m = re.search(
+        r"(?:https?://)?(?:www\.)?(?:t\.me|telegram\.me)/"
+        r"(?:s/)?([A-Za-z][A-Za-z0-9_]{4,31})"
+        r"(?:/\d+){0,2}/?(?:\?[^\s#]*)?(?:#[^\s]*)?",
         text, flags=re.IGNORECASE)
     if m:
         return m.group(1)
@@ -1348,6 +1350,13 @@ def parse_public_channel_link(message):
     if m:
         return m.group(1)
     return None
+
+
+def looks_like_telegram_link(message):
+    if not message.text or message.media:
+        return False
+    return bool(re.search(r"(?:t\.me|telegram\.me)/", message.text,
+                          flags=re.IGNORECASE))
 
 
 async def flood_retry_long(coro_fn, attempts=12):
@@ -1428,11 +1437,12 @@ async def run_channel_broadcast(status, source_ref):
                 "**admin** banao.", done_kb)
             return
         ctype = str(getattr(source.type, "value", source.type)).lower()
-        if ctype != "channel" or not getattr(source, "username", None):
+        if ctype not in ("channel", "supergroup", "group") or not getattr(source, "username", None):
             await _edit_status(
                 status,
-                "❌ Ye public channel nahi hai. Broadcast ke liye public "
-                "channel ka link bhejo, jaise `https://t.me/channelname`.",
+                "❌ Ye public group/channel nahi hai. Broadcast ke liye "
+                "public group ya channel ka link bhejo, jaise "
+                "`https://t.me/groupname`. Link aage forward nahi kiya gaya.",
                 done_kb)
             return
         # public-v10: source me bot admin pakka check karo
@@ -1441,14 +1451,18 @@ async def run_channel_broadcast(status, source_ref):
                 lambda: bot.get_chat_member(source.id, BOT_ID))
             member_status = str(
                 getattr(member.status, "value", member.status)).lower()
-            if member_status not in ("administrator", "creator", "owner"):
-                raise RuntimeError("bot admin nahi hai")
+            allowed = ("administrator", "creator", "owner")
+            if ctype in ("supergroup", "group"):
+                allowed += ("member", "restricted")
+            if member_status not in allowed:
+                raise RuntimeError("bot source me nahi hai")
         except Exception:
             await _edit_status(
                 status,
-                f"❌ Bot **{_safe_display(source.title or source.username)}** me admin nahi hai.\n"
-                "Pehle bot ko source channel me **admin** banao, phir "
-                "Broadcast button se wahi link dobara bhejo.", done_kb)
+                f"❌ Bot **{_safe_display(source.title or source.username)}** ke andar nahi hai / admin nahi hai.\n"
+                "Pehle bot ko source group/channel me **add + admin** "
+                "banao, phir Broadcast button se wahi link dobara bhejo. "
+                "Link aage forward nahi kiya gaya.", done_kb)
             return
 
         destinations = [c for c in chats_all()
@@ -1464,7 +1478,7 @@ async def run_channel_broadcast(status, source_ref):
             status,
             f"📢 **Channel broadcast shuru**\n"
             f"Source: **{_safe_display(source.title or source.username)}**\n"
-            f"🎬 Videos dhoondh raha hoon...")
+            f"📦 Content dhoondh raha hoon...")
         video_ids = []
         offset_id = 0
         while True:
@@ -1475,9 +1489,12 @@ async def run_channel_broadcast(status, source_ref):
             if not batch:
                 break
             for msg in batch:
-                document = getattr(msg, "document", None)
-                mime = str(getattr(document, "mime_type", "") or "").lower()
-                if getattr(msg, "video", None) or mime.startswith("video/"):
+                # public-v13: sirf video nahi, source ke andar ka saara
+                # asli content (text/photo/video/PDF/audio) jayega.
+                # Service/empty message skip hoga.
+                if getattr(msg, "service", None) or getattr(msg, "empty", None):
+                    continue
+                if (msg.text or msg.caption or getattr(msg, "media", None)):
                     video_ids.append(int(msg.id))
             offset_id = int(batch[-1].id)
             if len(batch) < 200:
@@ -1486,7 +1503,7 @@ async def run_channel_broadcast(status, source_ref):
         if not video_ids:
             await _edit_status(
                 status,
-                f"❌ **{_safe_display(source.title or source.username)}** me koi video nahi mili.",
+                f"❌ **{_safe_display(source.title or source.username)}** me koi content nahi mila.",
                 done_kb)
             return
 
@@ -1508,7 +1525,7 @@ async def run_channel_broadcast(status, source_ref):
                 status,
                 f"📢 **Channel broadcast chal raha hai**\n"
                 f"Source: **{_safe_display(source.title or source.username)}**\n"
-                f"🎬 Videos: `{total_videos}` • Destination: "
+                f"📦 Content: `{total_videos}` • Destination: "
                 f"`{completed_dests}/{total_dests}` ho gaya{current}\n"
                 f"✅ Forward: `{sent_total}` • ⏭ Duplicate skip: "
                 f"`{skipped_total}` • ❌ Fail: `{failed_total}`\n"
@@ -1595,11 +1612,11 @@ async def run_channel_broadcast(status, source_ref):
         text = (
             f"✅ **Channel broadcast ho gaya!**\n"
             f"Source: **{_safe_display(source.title or source.username)}**\n"
-            f"🎬 Videos: `{total_videos}` • Destination: `{total_dests}`\n"
+            f"📦 Content: `{total_videos}` • Destination: `{total_dests}`\n"
             f"✅ Forward: `{sent_total}` • ⏭ Duplicate skip: "
             f"`{skipped_total}` • ❌ Fail: `{failed_total}`\n"
-            "Dobara wahi link bhejoge to pehle gayi videos duplicate "
-            "nahi jayengi, sirf bachi/nayi jayengi.")
+            "Dobara wahi link bhejoge to pehle gaya content duplicate "
+            "nahi jayengi, sirf bacha/naya jayega.")
         if fail_reports:
             text += "\n\n❌ **Fail destination:**\n" + "\n".join(
                 fail_reports[:15])
@@ -1612,7 +1629,7 @@ async def run_channel_broadcast(status, source_ref):
         await _edit_status(
             status,
             f"❌ Channel broadcast ruk gaya: {e}\n"
-            "Jo videos ja chuki hain wo record ho gayi hain; dobara link "
+            "Jo content ja chuka hai wo record ho gaya hai; dobara link "
             "bhejoge to duplicate nahi jayengi.", done_kb)
     finally:
         CHANNEL_BROADCAST["running"] = False
@@ -1747,7 +1764,7 @@ async def run_create_forward(status, uid, source_ref, dests):
                 status,
                 f"📤 **Naye channelon me forward chal raha hai**\n"
                 f"Source: **{_safe_display(source.title or source.username)}**\n"
-                f"🎬 Videos: `{total_videos}` • 📝 Text: `{total_texts}` • "
+                f"📦 Content: `{total_videos}` • 📝 Text: `{total_texts}` • "
                 f"Channel: `{completed_dests}/{total_dests}` ho gaya{current}\n"
                 f"✅ Video forward: `{sent_total}` • 📌 Text pin: "
                 f"`{pinned_total}` • ⏭ Duplicate skip: `{skipped_total}` • "
@@ -1885,7 +1902,7 @@ async def run_create_forward(status, uid, source_ref, dests):
         text = (
             f"✅ **Forward ho gaya!**\n"
             f"Source: **{_safe_display(source.title or source.username)}**\n"
-            f"🎬 Videos: `{total_videos}` • 📝 Text: `{total_texts}` • "
+            f"📦 Content: `{total_videos}` • 📝 Text: `{total_texts}` • "
             f"Naye channel: `{total_dests}`\n"
             f"✅ Video forward: `{sent_total}` • 📌 Text pin: "
             f"`{pinned_total}` • ⏭ Duplicate skip: `{skipped_total}` • "
@@ -2502,11 +2519,13 @@ async def mychats_cmd(client, message):
 
 
 async def show_mychats(message, uid):
-    rows = chats_by_user(uid)
+    # public-v13: owner ko saare connected dikhenge, har ek ke saamne
+    # ek-click Hatao button. Normal user ko sirf apne chats.
+    rows = chats_all() if is_owner(uid) else chats_by_user(uid)
     if not rows:
         await message.reply("📋 Abhi tumhara koi channel/group connected nahi hai.")
         return
-    text = "📋 **Tumhare connected chats:**\n"
+    text = "📋 **Connected chats — hatana ho to ek click Hatao dabao:**\n"
     buttons = []
     for c in rows:
         icon = "📢" if c["chat_type"] == "channel" else "👥"
@@ -2570,10 +2589,10 @@ async def ask_broadcast(message, uid):
     # public-v10: Broadcast button ek hi hai; link = channel videos,
     # normal message = purana ek-message broadcast.
     await message.reply("📢 **Broadcast mode ON**\n"
-                        "1️⃣ **Public channel ka link** bhejoge to us channel ki "
-                        "**saari videos** sare connected group + channel me "
-                        "forward ho jayengi. Bot source channel aur sab "
-                        "destination me **admin** hona chahiye.\n"
+                        "1️⃣ **Public group/channel ka link** bhejoge to link "
+                        "nahi, uske **andar ka saara content** sare connected "
+                        "group + channel me forward hoga. Bot source aur sab "
+                        "destination me **add + admin** hona chahiye.\n"
                         "2️⃣ **Normal message** (text / photo / video / PDF) "
                         "bhejoge to wahi ek message sare connected group + "
                         "channel me jayega.\n"
@@ -2686,6 +2705,7 @@ async def callbacks(client, query):
             chat_deactivate(cid)
             schedule_backup()
             await msg.reply(f"❌ Hata diya: {row['title']}")
+            await show_mychats(msg, uid)
         else:
             await msg.reply("❌ Ye tumhara chat nahi hai.")
     elif data == "get_id":
@@ -2917,15 +2937,22 @@ async def state_handler(client, message):
         # public-v10: akela public channel link aaye to channel broadcast;
         # baaki har message par purana broadcast hi chalega.
         source_ref = parse_public_channel_link(message)
+        if not source_ref and looks_like_telegram_link(message):
+            await message.reply(
+                "❌ Ye public group/channel ka link nahi lag raha "
+                "(invite/private link hoga). **Link aage forward nahi "
+                "kiya gaya.** Public group/channel ka link bhejo, jaise "
+                "`https://t.me/groupname`")
+            return
         if source_ref:
             if CHANNEL_BROADCAST["running"]:
                 await message.reply(
-                    "⏳ Ek channel broadcast pehle se chal raha hai. "
+                    "⏳ Ek broadcast pehle se chal raha hai. "
                     "Wo khatam ho jaye, phir dusra link bhejo.")
                 return
             CHANNEL_BROADCAST["running"] = True
             status = await message.reply(
-                "📢 Public channel check ho raha hai...")
+                "📢 Public group/channel check ho raha hai, andar ka content jayega...")
             asyncio.create_task(run_channel_broadcast(status, source_ref))
             return
         if CHANNEL_BROADCAST["running"]:
