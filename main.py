@@ -41,7 +41,7 @@ logger = logging.getLogger("VILLAN_PUBLIC_BOT")
 logging.getLogger("pyrogram.session.session").setLevel(logging.ERROR)
 logging.getLogger("pyrogram.connection.connection").setLevel(logging.WARNING)
 
-VERSION = "public-v13"  # public-v13: public group/channel content broadcast + one-click remove
+VERSION = "public-v14"  # public-v14: create progress/countdown + connected chats permanent
 def _env_int(name, default=0):
     try:
         return int(os.environ.get(name, "") or default)
@@ -79,7 +79,9 @@ ADD_CHANNEL_CACHE = {}  # public-v11: uid -> apne public channels ki list
 ADD_AFTER_LOGIN = set()  # public-v11: login ke baad seedha channel list dikhao
 ADD_ALL_RUNNING = set()  # public-v11: "Sab Add + Admin" dobara na chale
 PENDING_CREATE_FORWARD = {}  # public-v12: uid -> naye bane channel, forward ke liye
-CREATE_GAP_SECONDS = 180  # public-v12: har channel ke beech 3 minute
+CREATE_GAP_SECONDS = 180  # har channel ke beech 3 minute
+CREATE_CANCEL = set()  # public-v14: uid jinhone create rokne ko bola
+BACKUP_LOCK = asyncio.Lock()
 
 # ---------------- DB ----------------
 _db_lock = asyncio.Lock()
@@ -380,7 +382,7 @@ async def _sleep_countdown(seconds, on_tick=None):
                 await on_tick(remaining)
             except Exception:
                 pass
-        step = min(30, remaining)
+        step = min(10, remaining)  # public-v14: waiting time har 10 sec fresh
         await asyncio.sleep(step)
         remaining -= step
 
@@ -596,11 +598,20 @@ async def do_create10(message, uid, title, base, creator_username="",
         used = set()
 
         async def show_progress(line):
+            baki = 10 - len(made)
+            made_text = ""
+            if made:
+                made_text = "\n" + "\n".join(
+                    f"{i}. https://t.me/{u}" for i, (_c, u) in enumerate(made, 1))
+            kb = InlineKeyboardMarkup([[InlineKeyboardButton(
+                "⏹ Create Roko", callback_data=f"create_cancel:{uid}")]])
             try:
                 await status.edit(
                     f"📢 **10 channel ban rahe hain...**\n"
                     f"Name: **{title}**\n"
-                    f"✅ {len(made)}/10 ban gaya\n{line}")
+                    f"✅ **Ban gaya: {len(made)}/10**\n"
+                    f"⏳ **Baki: {baki} channel**\n"
+                    f"{line}{made_text}", reply_markup=kb)
             except Exception:
                 pass
 
@@ -617,7 +628,11 @@ async def do_create10(message, uid, title, base, creator_username="",
                 f"try karega, kaam ruka nahi hai.")
 
         attempts = 0
+        CREATE_CANCEL.discard(uid)
         while len(made) < 10 and attempts < 20:
+            if uid in CREATE_CANCEL:
+                warns.append("Tumne create rok diya. Jo ban gaye wo connected rahenge.")
+                break
             attempts += 1
             await show_progress(
                 f"🔨 Channel {len(made) + 1}/10 ban raha hai...")
@@ -642,8 +657,9 @@ async def do_create10(message, uid, title, base, creator_username="",
                     await _sleep_countdown(
                         CREATE_GAP_SECONDS,
                         lambda rem: show_progress(
-                            f"⚠️ Ek try fail hua. **{_fmt_wait(rem)}** baad "
-                            f"channel {len(made) + 1}/10 dobara try hoga."))
+                            f"⚠️ Ek try fail hua.\n"
+                            f"⏱ **Waiting time bacha: {_fmt_wait(rem)}**\n"
+                            f"Uske baad channel {len(made) + 1}/10 dobara try hoga."))
                 continue
             used.add(res)
             if description:
@@ -670,8 +686,10 @@ async def do_create10(message, uid, title, base, creator_username="",
                 await _sleep_countdown(
                     CREATE_GAP_SECONDS,
                     lambda rem: show_progress(
-                        f"⏳ Agla channel ({len(made) + 1}/10) "
-                        f"**{_fmt_wait(rem)}** me banega."))
+                        f"⏱ **3 minute waiting — bacha: {_fmt_wait(rem)}**\n"
+                        f"⏳ Agla channel ({len(made) + 1}/10) uske baad banega.\n"
+                        f"🕐 Kul bacha samay lagbhag: "
+                        f"**{_fmt_wait(rem + max(0, 9 - len(made)) * CREATE_GAP_SECONDS)}**"))
         if len(made) == 10:
             record_create(uid)  # cooldown sirf pure 10 banne par
         if made:
@@ -686,7 +704,8 @@ async def do_create10(message, uid, title, base, creator_username="",
                         + "\n".join(f"https://t.me/{u}" for _, u in made))
                 except Exception:
                     pass
-        text = f"✅ **{len(made)}/10 channel ban gaye!**\nName: **{title}**\n"
+        text = (f"✅ **Ban gaya: {len(made)}/10**\n⏳ **Baki: {10-len(made)}**\n"
+                f"Name: **{title}**\n")
         for n, (_cid, uname) in enumerate(made, 1):
             text += f"\n{n}. https://t.me/{uname}"
         if made:
@@ -1246,9 +1265,9 @@ DEAD_ERRORS = ("chat not found", "bot was kicked", "bot is not a member",
 
 
 def maybe_deactivate(chat_id, err):
-    if any(x in str(err).lower() for x in DEAD_ERRORS):
-        chat_deactivate(chat_id)
-        return True
+    # public-v14: connected chat apne aap kabhi nahi hatega.
+    # Error aaye to sirf report hoga; hatana sirf owner/user ke
+    # ek-click Hatao button se hoga.
     return False
 
 
@@ -2019,13 +2038,28 @@ async def daily_scheduler():
 
 # ---------------- DB backup (redeploy par data na ude) ----------------
 async def backup_db():
+    """DB ka pakka snapshot backup chat me bhejo.
+    WAL wala fresh data bhi snapshot me aata hai, isliye redeploy par
+    connected chats gayab nahi hote."""
     if not BACKUP_CHAT_ID or not os.path.exists(DB_FILE):
         return
-    try:
-        await bot.send_document(BACKUP_CHAT_ID, DB_FILE,
-                                caption="GROUP_MAKING_DB_BACKUP")
-    except Exception as e:
-        logger.warning("db backup fail: %s", e)
+    async with BACKUP_LOCK:
+        snap = DB_FILE + ".backup-snapshot"
+        try:
+            src = sqlite3.connect(DB_FILE, timeout=30)
+            dst = sqlite3.connect(snap)
+            with dst:
+                src.backup(dst)
+            dst.close(); src.close()
+            await bot.send_document(BACKUP_CHAT_ID, snap,
+                                    caption="GROUP_MAKING_DB_BACKUP")
+        except Exception as e:
+            logger.warning("db backup fail: %s", e)
+        finally:
+            try:
+                os.remove(snap)
+            except Exception:
+                pass
 
 
 def schedule_backup():
@@ -2036,26 +2070,59 @@ def schedule_backup():
 
 
 async def restore_db():
-    """DB khaali ho aur BACKUP_CHAT_ID set ho to wahan se latest backup lao."""
+    """Redeploy par backup se connected chats wapas lao (merge).
+    Jo chat tumne khud hataya hai wo local record ki wajah se wapas
+    nahi aayega; jo sirf redeploy se gayab hua wo wapas aa jayega."""
     if not BACKUP_CHAT_ID:
+        print("⚠️ BACKUP_CHAT_ID set nahi hai — redeploy par connected "
+              "chats bachane ke liye ye env zaroor dalo.", flush=True)
         return
-    if os.path.exists(DB_FILE) and chats_all():
-        return
+    tmp = DB_FILE + ".restore-tmp"
     try:
         async for msg in bot.get_chat_history(BACKUP_CHAT_ID, limit=50):
             if msg.document and (msg.caption or "") == "GROUP_MAKING_DB_BACKUP":
-                await bot.download_media(msg, file_name=DB_FILE)
-                for suffix in ("-wal", "-shm"):
-                    try:
-                        os.remove(DB_FILE + suffix)
-                    except Exception:
-                        pass
-                db_init()  # purane backup me naye column na hon to bana do
-                logger.info("DB backup restore ho gaya")
-                return
+                await bot.download_media(msg, file_name=tmp)
+                break
+        else:
+            return
+        db_init()
+        old = sqlite3.connect(tmp); old.row_factory = sqlite3.Row
+        conn = _db()
+        # chats: backup wale jo local me nahi hain, wahi wapas lao.
+        # Local active/inactive haal hi final hai (manual Hatao bacha rahe).
+        old_cols = [r[1] for r in old.execute("PRAGMA table_info(chats)")]
+        for row in old.execute("SELECT * FROM chats").fetchall():
+            d = dict(row)
+            conn.execute(
+                "INSERT OR IGNORE INTO chats(chat_id,title,username,chat_type,"
+                "source,added_by,active,created_at,creator_username) "
+                "VALUES(?,?,?,?,?,?,?,?,?)",
+                (d["chat_id"], d.get("title",""), d.get("username",""),
+                 d.get("chat_type",""), d.get("source",""),
+                 d.get("added_by",0), d.get("active",1),
+                 d.get("created_at",0), d.get("creator_username","") or ""))
+        for table in ("settings", "user_sessions", "creates",
+                      "channel_broadcast_sent", "channel_forward_texts"):
+            try:
+                rows = old.execute(f"SELECT * FROM {table}").fetchall()
+            except Exception:
+                continue
+            for row in rows:
+                cols = list(dict(row).keys())
+                conn.execute(
+                    f"INSERT OR IGNORE INTO {table}({','.join(cols)}) "
+                    f"VALUES({','.join('?'*len(cols))})",
+                    [row[c] for c in cols])
+        conn.commit(); conn.close(); old.close()
+        logger.info("DB backup merge restore ho gaya")
+        print(f"♻️ Connected chats restore: {len(chats_all())}", flush=True)
     except Exception as e:
         logger.warning("db restore fail: %s", e)
-
+    finally:
+        try:
+            os.remove(tmp)
+        except Exception:
+            pass
 
 
 # ---------------- copyright monitor (din me ek baar subah 9) ----------------
@@ -2696,6 +2763,13 @@ async def callbacks(client, query):
                             f"Ye channel dusre account ka hai to wahi owner delete "
                             f"kar sakta hai. List se hatana hai to My Chats me "
                             f"❌ Hatao button dabao.")
+    elif data.startswith("create_cancel:"):
+        target = int(data.split(":", 1)[1])
+        if uid == target or is_owner(uid):
+            CREATE_CANCEL.add(target)
+            await msg.reply("⏹ Create rokne ko bol diya hai. Jo channel ban gaye hain wo connected rahenge, baki nahi banenge.")
+        else:
+            await msg.reply("❌ Ye tumhara create nahi hai.")
     elif data.startswith("rm:"):
         cid = int(data.split(":", 1)[1])
         conn = _db()
@@ -2703,7 +2777,7 @@ async def callbacks(client, query):
         conn.close()
         if row and (is_owner(uid) or row["added_by"] == uid):
             chat_deactivate(cid)
-            schedule_backup()
+            await backup_db()  # hataya hua redeploy par wapas na aaye
             await msg.reply(f"❌ Hata diya: {row['title']}")
             await show_mychats(msg, uid)
         else:
@@ -3012,6 +3086,7 @@ async def main():
     except Exception:
         pass
     await restore_db()
+    schedule_backup()
     await health_server()
     if setting_get("live_was_running") == "1" and DRIVE_FOLDER_ID \
             and YOUTUBE_STREAM_KEY and OWNER_ID:
