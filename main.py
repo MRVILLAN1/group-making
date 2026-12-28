@@ -41,7 +41,7 @@ logger = logging.getLogger("VILLAN_PUBLIC_BOT")
 logging.getLogger("pyrogram.session.session").setLevel(logging.ERROR)
 logging.getLogger("pyrogram.connection.connection").setLevel(logging.WARNING)
 
-VERSION = "public-v21"  # public-v14: create progress/countdown + connected chats permanent
+VERSION = "public-v22"  # public-v14: create progress/countdown + connected chats permanent
 def _env_int(name, default=0):
     try:
         return int(os.environ.get(name, "") or default)
@@ -1526,6 +1526,12 @@ async def run_channel_broadcast(status, source_ref, uid):
             if len(batch) < 200:
                 break
         video_ids.reverse()  # purani se nayi, numberwise order
+        # public-v22: same content baar-baar na jaye — duplicate ID hatao
+        seen_ids = set(); unique_ids = []
+        for mid in video_ids:
+            if mid not in seen_ids:
+                seen_ids.add(mid); unique_ids.append(mid)
+        video_ids = unique_ids
         if not video_ids:
             await _edit_status(
                 status,
@@ -1540,22 +1546,34 @@ async def run_channel_broadcast(status, source_ref, uid):
         fail_reports = []
         last_progress = 0.0
 
+        stop_kb = InlineKeyboardMarkup([[InlineKeyboardButton(
+            "⏹ Stop", callback_data="broadcast_stop")]])
+        CHANNEL_BROADCAST["stop"] = False
+        current_dest_no = [0]
+
         async def progress(dest_title="", force=False):
             nonlocal last_progress
             now = time.time()
             if not force and now - last_progress < 5:
                 return
             last_progress = now
-            current = f"\n📍 Abhi: **{dest_title}**" if dest_title else ""
+            grand_total = max(1, total_videos * total_dests)
+            done_all = sent_total + skipped_total
+            pct = min(100, int(done_all * 100 / grand_total))
+            hearts = " ".join("❤️" if i < pct // 10 else "🤍"
+                              for i in range(10))
+            current = (f"\n┣⪼ 📍 **Abhi ja raha hai: {dest_title} "
+                       f"({current_dest_no[0]}/{total_dests})**"
+                       if dest_title else "")
             await _edit_status(
                 status,
-                f"📢 **Channel broadcast chal raha hai**\n"
-                f"Source: **{_safe_display(source.title or source.username)}**\n"
-                f"📦 Content: `{total_videos}` • Destination: "
-                f"`{completed_dests}/{total_dests}` ho gaya{current}\n"
-                f"✅ Forward: `{sent_total}` • ⏭ Duplicate skip: "
-                f"`{skipped_total}` • ❌ Fail: `{failed_total}`\n"
-                "⏳ FloodWait aaya to bot ruk kar apne aap aage badhega.")
+                f"╭━━━━❰ᴘʀᴏɢʀᴇss ʙᴀʀ❱━➣\n"
+                f"┣⪼ {hearts} **{pct}%**\n"
+                f"┣⪼ 📦 **Content: {total_videos} | Channel: "
+                f"{completed_dests}/{total_dests} complete**{current}\n"
+                f"┣⪼ ✅ **Forward: {sent_total} | ⏭ Skip: "
+                f"{skipped_total} | ❌ Fail: {failed_total}**\n"
+                f"╰━━➣ **MR. VILLAIN 2.0**", stop_kb)
 
         async def forward_any(dest_id, ids):
             try:
@@ -1566,7 +1584,10 @@ async def run_channel_broadcast(status, source_ref, uid):
                     lambda: reader.forward_messages(dest_id, source.id, ids))
 
         await progress(force=True)
-        for dest in destinations:
+        for dest_no, dest in enumerate(destinations, 1):
+            if CHANNEL_BROADCAST.get("stop"):
+                break
+            current_dest_no[0] = dest_no
             dest_id = int(dest["chat_id"])
             dest_title = _safe_display(dest.get("title") or dest.get("username") or str(dest_id))
             already = channel_broadcast_done_ids(source.id, dest_id)
@@ -1579,6 +1600,8 @@ async def run_channel_broadcast(status, source_ref, uid):
             # public-v10: 20-20 ke hisse, taaki 300+ videos par bhi
             # FloodWait sambhle aur progress beech-beech me dikhe.
             for start in range(0, len(pending), 20):
+                if CHANNEL_BROADCAST.get("stop"):
+                    break
                 chunk = pending[start:start + 20]
                 try:
                     result = await forward_any(dest_id, list(chunk))
@@ -1603,7 +1626,7 @@ async def run_channel_broadcast(status, source_ref, uid):
                     fatal_midway = False
                     for pos, mid in enumerate(chunk):
                         try:
-                            await forward_any(dest_id, one)
+                            await forward_any(dest_id, mid)
                             channel_broadcast_mark(source.id, dest_id, [mid])
                             dest_sent += 1
                             sent_total += 1
@@ -1640,7 +1663,7 @@ async def run_channel_broadcast(status, source_ref, uid):
             await asyncio.sleep(1)
 
         text = (
-            f"✅ **Channel broadcast ho gaya!**\n"
+            f"{'⏹ **Broadcast rok diya gaya!**' if CHANNEL_BROADCAST.get('stop') else '✅ **Channel broadcast ho gaya!**'}\n"
             f"Source: **{_safe_display(source.title or source.username)}**\n"
             f"📦 Content: `{total_videos}` • Destination: `{total_dests}`\n"
             f"✅ Forward: `{sent_total}` • ⏭ Duplicate skip: "
@@ -2825,6 +2848,12 @@ async def callbacks(client, query):
                             f"Ye channel dusre account ka hai to wahi owner delete "
                             f"kar sakta hai. List se hatana hai to My Chats me "
                             f"❌ Hatao button dabao.")
+    elif data == "broadcast_stop":
+        if is_owner(uid):
+            CHANNEL_BROADCAST["stop"] = True
+            await msg.reply("⏹ Broadcast rokne ko bol diya hai. Jo gaya wo record hai, dobara link doge to wahi se aage badhega.")
+        else:
+            await msg.reply("❌ Ye sirf owner ke liye hai.")
     elif data.startswith("create_cancel:"):
         target = int(data.split(":", 1)[1])
         if uid == target or is_owner(uid):
