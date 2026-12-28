@@ -41,7 +41,7 @@ logger = logging.getLogger("VILLAN_PUBLIC_BOT")
 logging.getLogger("pyrogram.session.session").setLevel(logging.ERROR)
 logging.getLogger("pyrogram.connection.connection").setLevel(logging.WARNING)
 
-VERSION = "public-v18"  # public-v14: create progress/countdown + connected chats permanent
+VERSION = "public-v19"  # public-v14: create progress/countdown + connected chats permanent
 def _env_int(name, default=0):
     try:
         return int(os.environ.get(name, "") or default)
@@ -1442,15 +1442,25 @@ async def _edit_status(status, text, reply_markup=None):
         pass
 
 
-async def run_channel_broadcast(status, source_ref):
+async def run_channel_broadcast(status, source_ref, uid):
     """Public source channel ki saari videos sab connected chats me forward.
     Bot source aur destinations me admin hona chahiye. Nayi videos ke liye
     auto-forward nahi hai; owner dobara link dega to sirf bachi hui jayengi."""
     done_kb = InlineKeyboardMarkup([[InlineKeyboardButton(
         "❌ Done / Band karo", callback_data="done_mode")]])
     try:
+        # public-v19: bot history nahi padh sakta (BOT_METHOD_INVALID),
+        # isliye content owner ke login account se padha jayega.
+        reader = await get_user_client(uid)
+        if reader is None:
+            await _edit_status(
+                status,
+                "🔐 Pehle bot me **login** karo. Link ka andar ka content "
+                "tumhare login account se padha jayega, bot history nahi "
+                "padh sakta. Login karke phir link bhejo.", done_kb)
+            return
         try:
-            source = await flood_retry_long(lambda: bot.get_chat(source_ref))
+            source = await flood_retry_long(lambda: reader.get_chat(source_ref))
         except Exception as e:
             await _edit_status(
                 status,
@@ -1467,26 +1477,6 @@ async def run_channel_broadcast(status, source_ref):
                 "`https://t.me/groupname`. Link aage forward nahi kiya gaya.",
                 done_kb)
             return
-        # public-v10: source me bot admin pakka check karo
-        try:
-            member = await flood_retry_long(
-                lambda: bot.get_chat_member(source.id, BOT_ID))
-            member_status = str(
-                getattr(member.status, "value", member.status)).lower()
-            allowed = ("administrator", "creator", "owner")
-            if ctype in ("supergroup", "group"):
-                allowed += ("member", "restricted")
-            if member_status not in allowed:
-                raise RuntimeError("bot source me nahi hai")
-        except Exception:
-            await _edit_status(
-                status,
-                f"❌ Bot **{_safe_display(source.title or source.username)}** ke andar nahi hai / admin nahi hai.\n"
-                "Pehle bot ko source group/channel me **add + admin** "
-                "banao, phir Broadcast button se wahi link dobara bhejo. "
-                "Link aage forward nahi kiya gaya.", done_kb)
-            return
-
         destinations = [c for c in chats_all()
                         if int(c["chat_id"]) != int(source.id)]
         if not destinations:
@@ -1505,7 +1495,7 @@ async def run_channel_broadcast(status, source_ref):
         offset_id = 0
         while True:
             async def fetch_batch(oid=offset_id):
-                return [msg async for msg in bot.get_chat_history(
+                return [msg async for msg in reader.get_chat_history(
                     source.id, limit=200, offset_id=oid)]
             batch = await flood_retry_long(fetch_batch)
             if not batch:
@@ -1553,6 +1543,14 @@ async def run_channel_broadcast(status, source_ref):
                 f"`{skipped_total}` • ❌ Fail: `{failed_total}`\n"
                 "⏳ FloodWait aaya to bot ruk kar apne aap aage badhega.")
 
+        async def forward_any(dest_id, ids):
+            try:
+                return await flood_retry_long(
+                    lambda: bot.forward_messages(dest_id, source.id, ids))
+            except Exception:
+                return await flood_retry_long(
+                    lambda: reader.forward_messages(dest_id, source.id, ids))
+
         await progress(force=True)
         for dest in destinations:
             dest_id = int(dest["chat_id"])
@@ -1569,9 +1567,7 @@ async def run_channel_broadcast(status, source_ref):
             for start in range(0, len(pending), 20):
                 chunk = pending[start:start + 20]
                 try:
-                    result = await flood_retry_long(
-                        lambda ids=list(chunk): bot.forward_messages(
-                            dest_id, source.id, ids))
+                    result = await forward_any(dest_id, list(chunk))
                     sent_ids, returned = _forwarded_source_ids(result, chunk)
                     if sent_ids:
                         channel_broadcast_mark(source.id, dest_id, sent_ids)
@@ -1593,9 +1589,7 @@ async def run_channel_broadcast(status, source_ref):
                     fatal_midway = False
                     for pos, mid in enumerate(chunk):
                         try:
-                            await flood_retry_long(
-                                lambda one=mid: bot.forward_messages(
-                                    dest_id, source.id, one))
+                            await forward_any(dest_id, one)
                             channel_broadcast_mark(source.id, dest_id, [mid])
                             dest_sent += 1
                             sent_total += 1
@@ -3073,7 +3067,7 @@ async def state_handler(client, message):
             CHANNEL_BROADCAST["running"] = True
             status = await message.reply(
                 "📢 Public group/channel check ho raha hai, andar ka content jayega...")
-            asyncio.create_task(run_channel_broadcast(status, source_ref))
+            asyncio.create_task(run_channel_broadcast(status, source_ref, uid))
             return
         if CHANNEL_BROADCAST["running"]:
             await message.reply(
