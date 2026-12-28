@@ -41,7 +41,7 @@ logger = logging.getLogger("VILLAN_PUBLIC_BOT")
 logging.getLogger("pyrogram.session.session").setLevel(logging.ERROR)
 logging.getLogger("pyrogram.connection.connection").setLevel(logging.WARNING)
 
-VERSION = "public-v19"  # public-v14: create progress/countdown + connected chats permanent
+VERSION = "public-v20"  # public-v14: create progress/countdown + connected chats permanent
 def _env_int(name, default=0):
     try:
         return int(os.environ.get(name, "") or default)
@@ -1493,11 +1493,17 @@ async def run_channel_broadcast(status, source_ref, uid):
             f"📦 Content dhoondh raha hoon...")
         video_ids = []
         offset_id = 0
+        seen_offsets = set()
+        last_edit = 0.0
         while True:
+            if offset_id in seen_offsets:
+                break
+            seen_offsets.add(offset_id)
             async def fetch_batch(oid=offset_id):
                 return [msg async for msg in reader.get_chat_history(
                     source.id, limit=200, offset_id=oid)]
-            batch = await flood_retry_long(fetch_batch)
+            batch = await asyncio.wait_for(
+                flood_retry_long(fetch_batch), timeout=120)
             if not batch:
                 break
             for msg in batch:
@@ -1509,9 +1515,17 @@ async def run_channel_broadcast(status, source_ref, uid):
                 if (msg.text or msg.caption or getattr(msg, "media", None)):
                     video_ids.append(int(msg.id))
             offset_id = int(batch[-1].id)
+            if time.time() - last_edit >= 10:
+                last_edit = time.time()
+                await _edit_status(
+                    status,
+                    f"📢 **Channel broadcast shuru**\n"
+                    f"Source: **{_safe_display(source.title or source.username)}**\n"
+                    f"📦 Content mila abhi tak: `{len(video_ids)}`\n"
+                    "⏳ Aur dhoondh raha hoon, wait karo...")
             if len(batch) < 200:
                 break
-        video_ids.reverse()  # public-v10: purani se nayi, numberwise order
+        video_ids.reverse()  # purani se nayi, numberwise order
         if not video_ids:
             await _edit_status(
                 status,
@@ -2041,6 +2055,24 @@ async def backup_db():
     if not BACKUP_CHAT_ID or not os.path.exists(DB_FILE):
         return
     async with BACKUP_LOCK:
+        # public-v20: khaali DB ka backup pin mat karo
+        try:
+            chk = sqlite3.connect(DB_FILE, timeout=30)
+            tables = {r[0] for r in chk.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'")}
+            n = 0
+            if "chats" in tables:
+                n += chk.execute("SELECT COUNT(*) FROM chats").fetchone()[0]
+            if "user_sessions" in tables:
+                n += chk.execute(
+                    "SELECT COUNT(*) FROM user_sessions").fetchone()[0]
+            chk.close()
+            if not tables or n == 0:
+                logger.warning("backup skip: DB khaali hai")
+                return
+        except Exception as e:
+            logger.warning("backup check fail: %s", e)
+            return
         snap = DB_FILE + ".backup-snapshot"
         try:
             src = sqlite3.connect(DB_FILE, timeout=30)
@@ -2094,6 +2126,13 @@ async def restore_db():
         await bot.download_media(msg, file_name=tmp)
         db_init()
         old = sqlite3.connect(tmp); old.row_factory = sqlite3.Row
+        old_tables = {r[0] for r in old.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'")}
+        if "chats" not in old_tables:
+            print("⚠️ Pinned backup khaali hai, ignore kiya. Login + "
+                  "connect karne par naya sahi backup pin hoga.", flush=True)
+            old.close()
+            return
         conn = _db()
         # chats: backup wale jo local me nahi hain, wahi wapas lao.
         # Local active/inactive haal hi final hai (manual Hatao bacha rahe).
